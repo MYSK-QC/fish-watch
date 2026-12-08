@@ -1,0 +1,43 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Build unsigned archive
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project FishWatch.xcodeproj \
+            -scheme FishWatch \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/FishWatch.xcarchive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            archive
+
+      - name: Pack unsigned IPA
+        run: |
+          mkdir -p build/Payload
+          cp -R build/FishWatch.xcarchive/Products/Applications/FishWatch.app build/Payload/
+          cd build && zip -qry FishWatch-unsigned.ipa Payload
+          ls -lh FishWatch-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FishWatch-unsigned-ipa
+          path: build/FishWatch-unsigned.ipa
