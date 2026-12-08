@@ -55,7 +55,7 @@ struct ContentView: View {
                 Button("设置") { showSettings = true }
             }
             .sheet(isPresented: $showSettings) {
-                SettingsView(settings: $settings)
+                NavigationStack { SettingsView(settings: $settings) }
             }
             .onChange(of: settings) { _, value in
                 value.save(to: .standard)
@@ -115,6 +115,10 @@ struct SettingsView: View {
                     .autocorrectionDisabled()
             }
             Section {
+                Button("保存并返回") {
+                    settings = EndpointSettings(baseURL: base.trimmingCharacters(in: .whitespaces), token: token, model: model.isEmpty ? "ake" : model)
+                    dismiss()
+                }
                 Text("地址填到 /v1 为止，模型名决定找哪条鱼。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -134,3 +138,4 @@ struct SettingsView: View {
         }
     }
 }
+
