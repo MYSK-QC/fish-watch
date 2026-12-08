@@ -7,8 +7,6 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    DEVELOPMENT_TEAM: ""
-    CODE_SIGN_STYLE: Manual
     CODE_SIGNING_ALLOWED: NO
     CODE_SIGNING_REQUIRED: NO
 targets:
@@ -19,14 +17,13 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mysk.fishwatch
-        INFOPLIST_KEY_UILaunchScreen_Generation: YES
         GENERATE_INFOPLIST_FILE: YES
         TARGETED_DEVICE_FAMILY: "1,2"
     dependencies:
       - target: FishWatchWatch
         embed: true
   FishWatchWatch:
-    type: application
+    type: application.watchapp2
     platform: watchOS
     sources: [Sources/Watch, Sources/Shared]
     settings:
@@ -34,9 +31,4 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.mysk.fishwatch.watchkitapp
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_WKWatchOnly: YES
-        INFOPLIST_KEY_WKApplication: YES
         TARGETED_DEVICE_FAMILY: "4"
-    dependencies:
-      - sdk: WatchKit.framework
-        weak: true
-        embed: false
