@@ -16,6 +16,7 @@ struct ContentView: View {
     @State private var busy = false
     @State private var errorText: String?
     @State private var showSettings = false
+    @FocusState private var inputFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -30,6 +31,8 @@ struct ContentView: View {
                         }
                         .padding()
                     }
+                    .scrollDismissesKeyboard(.interactively)
+                    .onTapGesture { inputFocused = false }
                     .onChange(of: messages.count) { _, _ in
                         if let last = messages.last { withAnimation { proxy.scrollTo(last.id, anchor: .bottom) } }
                     }
@@ -41,7 +44,9 @@ struct ContentView: View {
                     TextField("说点什么…", text: $draft, axis: .vertical)
                         .textFieldStyle(.roundedBorder)
                         .lineLimit(1...4)
+                        .focused($inputFocused)
                     Button {
+                        inputFocused = false
                         Task { await send() }
                     } label: {
                         Image(systemName: "paperplane.fill")
@@ -52,7 +57,11 @@ struct ContentView: View {
             }
             .navigationTitle(settings.model)
             .toolbar {
-                Button("设置") { showSettings = true }
+                ToolbarItem(placement: .topBarTrailing) { Button("设置") { showSettings = true } }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { inputFocused = false }
+                }
             }
             .sheet(isPresented: $showSettings) {
                 NavigationStack { SettingsView(settings: $settings) }
@@ -60,9 +69,14 @@ struct ContentView: View {
             .onChange(of: settings) { _, value in
                 value.save(to: .standard)
                 PhoneLink.shared.publish(value)
+                messages = MessageStore.load(model: value.model)
             }
             .onAppear {
                 PhoneLink.shared.start()
+                messages = MessageStore.load(model: settings.model)
+            }
+            .onChange(of: messages.count) { _, _ in
+                MessageStore.save(messages, model: settings.model)
             }
         }
     }
@@ -125,12 +139,6 @@ struct SettingsView: View {
             }
         }
         .navigationTitle("设置")
-        .toolbar {
-            Button("保存") {
-                settings = EndpointSettings(baseURL: base.trimmingCharacters(in: .whitespaces), token: token, model: model.isEmpty ? "ake" : model)
-                dismiss()
-            }
-        }
         .onAppear {
             base = settings.baseURL
             token = settings.token
@@ -138,4 +146,3 @@ struct SettingsView: View {
         }
     }
 }
-
