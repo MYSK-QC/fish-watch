@@ -20,7 +20,9 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         TARGETED_DEVICE_FAMILY: "1,2"
-    dependencies: []
+    dependencies:
+      - target: FishWatchWatch
+        embed: true
   FishWatchWatch:
     type: application.watchapp2
     platform: watchOS
