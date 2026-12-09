@@ -11,6 +11,7 @@ struct Conversation: Identifiable, Codable, Equatable {
     var name: String
     var endpoint: ConvoEndpoint
     var messages: [ChatMessage]
+    var pendingMessage: ChatMessage?
 
     init(name: String, endpoint: ConvoEndpoint = ConvoEndpoint(), messages: [ChatMessage] = []) {
         self.id = UUID()
@@ -19,8 +20,77 @@ struct Conversation: Identifiable, Codable, Equatable {
         self.messages = messages
     }
 
+    var timeline: [ChatMessage] {
+        messages + (pendingMessage.map { [$0] } ?? [])
+    }
+
+    var canChangeEndpoint: Bool { messages.isEmpty && pendingMessage == nil }
+
+    mutating func stage(_ text: String) -> ChatMessage? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard pendingMessage == nil, !trimmed.isEmpty else { return nil }
+        let message = ChatMessage(role: .user, text: trimmed)
+        pendingMessage = message
+        return message
+    }
+
+    @discardableResult
+    mutating func complete(_ userMessageID: UUID, reply: String) -> Bool {
+        guard let pendingMessage, pendingMessage.id == userMessageID else { return false }
+        messages.append(pendingMessage)
+        messages.append(ChatMessage(role: .assistant, text: reply))
+        self.pendingMessage = nil
+        return true
+    }
+
     var subtitle: String {
         messages.last?.text.replacingOccurrences(of: "\n", with: " ") ?? "还没聊过"
+    }
+}
+
+extension ConvoEndpoint {
+    var requestSettings: EndpointSettings {
+        EndpointSettings(baseURL: baseURL, token: token, model: model)
+    }
+}
+
+struct WatchSelection: Codable, Equatable {
+    let conversationID: UUID?
+    let name: String
+    let endpoint: EndpointSettings
+
+    static let none = WatchSelection(conversationID: nil, name: "", endpoint: EndpointSettings())
+    static let storageKey = "watch.selection.v1"
+
+    init(conversationID: UUID?, name: String, endpoint: EndpointSettings) {
+        self.conversationID = conversationID
+        self.name = name
+        self.endpoint = endpoint
+    }
+
+    init(_ conversation: Conversation) {
+        self.init(conversationID: conversation.id, name: conversation.name,
+                  endpoint: conversation.endpoint.requestSettings)
+    }
+
+    struct HistoryKey: Hashable {
+        let conversationID: UUID
+        let endpoint: EndpointSettings
+    }
+
+    var historyKey: HistoryKey? {
+        guard let conversationID, endpoint.isReady else { return nil }
+        return HistoryKey(conversationID: conversationID, endpoint: endpoint)
+    }
+
+    static func load(from defaults: UserDefaults = .standard) -> WatchSelection {
+        guard let data = defaults.data(forKey: storageKey),
+              let selection = try? JSONDecoder().decode(WatchSelection.self, from: data) else { return .none }
+        return selection
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(self) { defaults.set(data, forKey: Self.storageKey) }
     }
 }
 

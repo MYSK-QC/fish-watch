@@ -11,14 +11,13 @@ struct FishWatchApp: App {
 
 struct ConversationListView: View {
     @State private var conversations: [Conversation] = ConvoStore.seedIfNeeded()
+    @State private var sendingIDs: Set<UUID> = []
 
     var body: some View {
         NavigationStack {
             List {
-                ForEach($conversations) { $convo in
-                    NavigationLink {
-                        ChatView(convo: $convo)
-                    } label: {
+                ForEach(conversations) { convo in
+                    NavigationLink(value: convo.id) {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(convo.name).font(.headline)
                             Text(convo.subtitle)
@@ -30,45 +29,54 @@ struct ConversationListView: View {
                 }
                 .onDelete { indexSet in
                     conversations.remove(atOffsets: indexSet)
+                    save()
+                    if let selectedID = WatchSelection.load().conversationID,
+                       !conversations.contains(where: { $0.id == selectedID }) {
+                        PhoneLink.shared.publish(.none)
+                    }
                 }
             }
             .navigationTitle("鱼信")
+            .navigationDestination(for: UUID.self) { id in
+                if let snapshot = conversations.first(where: { $0.id == id }) {
+                    ChatView(convo: binding(for: snapshot), sendingIDs: $sendingIDs)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         conversations.append(Conversation(name: "新对话"))
+                        save()
                     } label: {
                         Image(systemName: "plus")
                     }
                 }
             }
-            .onChange(of: conversations) { _, value in
-                ConvoStore.save(value)
-            }
-            .onAppear {
-                PhoneLink.shared.start()
-                publishToWatch()
-            }
-            .onChange(of: conversations.count) { _, _ in
-                publishToWatch()
-            }
+            .onAppear { PhoneLink.shared.start() }
         }
     }
-    private func publishToWatch() {
-        guard let first = conversations.first else { return }
-        var endpoint = EndpointSettings()
-        endpoint.baseURL = first.endpoint.baseURL
-        endpoint.token = first.endpoint.token
-        endpoint.model = first.endpoint.model
-        endpoint.save(to: .standard)
-        PhoneLink.shared.publish(endpoint)
+
+    private func binding(for snapshot: Conversation) -> Binding<Conversation> {
+        Binding(
+            get: { conversations.first(where: { $0.id == snapshot.id }) ?? snapshot },
+            set: { updated in
+                guard updated.id == snapshot.id,
+                      let index = conversations.firstIndex(where: { $0.id == snapshot.id }) else { return }
+                conversations[index] = updated
+                save()
+            }
+        )
     }
+
+    private func save() { ConvoStore.save(conversations) }
 }
 
 struct ChatView: View {
     @Binding var convo: Conversation
     @State private var draft = ""
-    @State private var busy = false
+    @Binding var sendingIDs: Set<UUID>
+    @State private var confirmDiscard = false
+    private var busy: Bool { sendingIDs.contains(convo.id) }
     @State private var errorText: String?
     @State private var showSettings = false
     @FocusState private var inputFocused: Bool
@@ -78,7 +86,7 @@ struct ChatView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(convo.messages) { message in
+                        ForEach(convo.timeline) { message in
                             bubble(message).id(message.id)
                         }
                         if busy { Text("她正在打字…").font(.footnote).foregroundStyle(.secondary) }
@@ -87,14 +95,22 @@ struct ChatView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .onTapGesture { inputFocused = false }
-                .onChange(of: convo.messages.count) { _, _ in
-                    if let last = convo.messages.last {
+                .onChange(of: convo.timeline.last?.id) { _, _ in
+                    if let last = convo.timeline.last {
                         withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
                     }
                 }
             }
             if let errorText {
                 Text(errorText).font(.footnote).foregroundStyle(.red).padding(.horizontal)
+            }
+            if convo.pendingMessage != nil, !busy {
+                HStack {
+                    Text("消息待确认").font(.footnote)
+                    Button("重试") { Task { await send(retry: true) } }
+                    Button("从本机放弃", role: .destructive) { confirmDiscard = true }
+                }
+                .padding(.horizontal)
             }
             HStack(spacing: 8) {
                 TextField("说点什么…", text: $draft, axis: .vertical)
@@ -107,7 +123,8 @@ struct ChatView: View {
                 } label: {
                     Image(systemName: "paperplane.fill")
                 }
-                .disabled(busy || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(busy || convo.pendingMessage != nil || !convo.endpoint.requestSettings.isReady
+                          || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .padding()
         }
@@ -124,6 +141,17 @@ struct ChatView: View {
         .sheet(isPresented: $showSettings) {
             NavigationStack { ConversationSettingsView(convo: $convo) }
         }
+        .onAppear { publishToWatch() }
+        .onChange(of: WatchSelection(convo)) { _, _ in publishToWatch() }
+        .confirmationDialog("放弃本机待确认消息？", isPresented: $confirmDiscard, titleVisibility: .visible) {
+            Button("放弃", role: .destructive) {
+                guard !busy else { return }
+                convo.pendingMessage = nil
+                errorText = nil
+            }
+        } message: {
+            Text("服务端可能已经收到了这条消息。建议先重试，避免重复发送。")
+        }
     }
 
     private func bubble(_ message: ChatMessage) -> some View {
@@ -138,21 +166,33 @@ struct ChatView: View {
         }
     }
 
-    private func send() async {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        draft = ""
+    @MainActor
+    private func publishToWatch() {
+        PhoneLink.shared.publish(WatchSelection(convo))
+    }
+
+    @MainActor
+    private func send(retry: Bool = false) async {
+        let conversationID = convo.id
+        let settings = convo.endpoint.requestSettings
+        guard settings.isReady, !sendingIDs.contains(conversationID) else { return }
+        let pending: ChatMessage
+        if retry {
+            guard let existing = convo.pendingMessage else { return }
+            pending = existing
+        } else {
+            guard let staged = convo.stage(draft) else { return }
+            pending = staged
+            draft = ""
+        }
         errorText = nil
-        convo.messages.append(ChatMessage(role: .user, text: text))
-        busy = true
-        defer { busy = false }
+        let history = convo.messages
+        sendingIDs.insert(conversationID)
+        defer { sendingIDs.remove(conversationID) }
         do {
-            var endpoint = EndpointSettings()
-            endpoint.baseURL = convo.endpoint.baseURL
-            endpoint.token = convo.endpoint.token
-            endpoint.model = convo.endpoint.model
-            let reply = try await ChatClient(settings: endpoint).send(convo.messages)
-            convo.messages.append(ChatMessage(role: .assistant, text: reply))
+            let reply = try await ChatClient(settings: settings).send(history: history, pending: pending)
+            guard convo.id == conversationID, convo.endpoint.requestSettings == settings else { return }
+            convo.complete(pending.id, reply: reply)
         } catch {
             errorText = error.localizedDescription
         }
@@ -181,15 +221,21 @@ struct ConversationSettingsView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
             }
+            .disabled(!convo.canChangeEndpoint)
             Section {
                 Button("保存并返回") {
                     convo.name = name.isEmpty ? convo.name : name
-                    convo.endpoint.baseURL = base.trimmingCharacters(in: .whitespaces)
-                    convo.endpoint.token = token
-                    convo.endpoint.model = model.isEmpty ? convo.endpoint.model : model
+                    if convo.canChangeEndpoint {
+                        convo.endpoint.baseURL = base.trimmingCharacters(in: .whitespacesAndNewlines)
+                        convo.endpoint.token = token
+                        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmedModel.isEmpty { convo.endpoint.model = trimmedModel }
+                    }
                     dismiss()
                 }
-                Text("每个对话可以填不同的地址和模型；地址填到 /v1 为止。")
+                Text(convo.canChangeEndpoint
+                     ? "每个对话可以填不同的地址和模型；地址填到 /v1 为止。"
+                     : "已有聊天记录或待确认消息。更换接口、令牌或模型时，请返回列表新建对话。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

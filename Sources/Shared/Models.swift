@@ -15,7 +15,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     }
 }
 
-struct EndpointSettings: Codable, Equatable {
+struct EndpointSettings: Codable, Hashable {
     var baseURL: String = ""
     var token: String = ""
     var model: String = "ake"
