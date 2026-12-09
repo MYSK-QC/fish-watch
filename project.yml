@@ -32,5 +32,5 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.mysk.fishwatch.watchkitapp
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_WKWatchOnly: NO
-        INFOPLIST_KEY_WKCompanionAppBundleIdentifier: com.mysk.fishwatch
+        INFOPLIST_KEY_WKCompanionAppBundleIdentifier: com.mysk.fishwatch.5686A64T4X
         TARGETED_DEVICE_FAMILY: "4"
