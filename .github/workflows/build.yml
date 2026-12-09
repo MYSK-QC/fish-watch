@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, review/fishwatch-chat-reliability]
   workflow_dispatch:
 
 jobs:
@@ -16,6 +16,9 @@ jobs:
 
       - name: Generate project
         run: xcodegen generate
+
+      - name: Test chat state and request handling
+        run: bash tests/smoke.sh
 
       - name: Build unsigned archive
         run: |
