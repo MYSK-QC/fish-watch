@@ -4,14 +4,53 @@ import SwiftUI
 struct FishWatchApp: App {
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            ConversationListView()
         }
     }
 }
 
-struct ContentView: View {
-    @State private var settings = EndpointSettings.load(from: .standard)
-    @State private var messages: [ChatMessage] = []
+struct ConversationListView: View {
+    @State private var conversations: [Conversation] = ConvoStore.seedIfNeeded()
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach($conversations) { $convo in
+                    NavigationLink {
+                        ChatView(convo: $convo)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(convo.name).font(.headline)
+                            Text(convo.subtitle)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .onDelete { indexSet in
+                    conversations.remove(atOffsets: indexSet)
+                }
+            }
+            .navigationTitle("鱼信")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        conversations.append(Conversation(name: "新对话"))
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                }
+            }
+            .onChange(of: conversations) { _, value in
+                ConvoStore.save(value)
+            }
+        }
+    }
+}
+
+struct ChatView: View {
+    @Binding var convo: Conversation
     @State private var draft = ""
     @State private var busy = false
     @State private var errorText: String?
@@ -19,81 +58,55 @@ struct ContentView: View {
     @FocusState private var inputFocused: Bool
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 8) {
-                            ForEach(messages) { message in
-                                bubble(message).id(message.id)
-                            }
-                            if busy { Text("她正在打字…").font(.footnote).foregroundStyle(.secondary) }
+        VStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(convo.messages) { message in
+                            bubble(message).id(message.id)
                         }
-                        .padding()
+                        if busy { Text("她正在打字…").font(.footnote).foregroundStyle(.secondary) }
                     }
-                    .scrollDismissesKeyboard(.interactively)
-                    .onTapGesture { inputFocused = false }
-                    .onChange(of: messages.count) { _, _ in
-                        if let last = messages.last { withAnimation { proxy.scrollTo(last.id, anchor: .bottom) } }
-                    }
+                    .padding()
                 }
-                if let errorText {
-                    Text(errorText).font(.footnote).foregroundStyle(.red).padding(.horizontal)
-                }
-                HStack(spacing: 8) {
-                    TextField("说点什么…", text: $draft, axis: .vertical)
-                        .textFieldStyle(.roundedBorder)
-                        .lineLimit(1...4)
-                        .focused($inputFocused)
-                    Button {
-                        inputFocused = false
-                        Task { await send() }
-                    } label: {
-                        Image(systemName: "paperplane.fill")
-                    }
-                    .disabled(busy || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-                .padding()
-            }
-            .navigationTitle(settings.model)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Menu {
-                        ForEach(["su", "ake"], id: \.self) { name in
-                            Button(name == "su" ? "溯" : "阿壳") {
-                                settings.model = name
-                                settings.save(to: .standard)
-                                messages = MessageStore.load(model: name)
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(settings.model == "su" ? "溯" : "阿壳")
-                            Image(systemName: "chevron.down").font(.caption2)
-                        }
+                .scrollDismissesKeyboard(.interactively)
+                .onTapGesture { inputFocused = false }
+                .onChange(of: convo.messages.count) { _, _ in
+                    if let last = convo.messages.last {
+                        withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) { Button("设置") { showSettings = true } }
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("完成") { inputFocused = false }
+            }
+            if let errorText {
+                Text(errorText).font(.footnote).foregroundStyle(.red).padding(.horizontal)
+            }
+            HStack(spacing: 8) {
+                TextField("说点什么…", text: $draft, axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(1...4)
+                    .focused($inputFocused)
+                Button {
+                    inputFocused = false
+                    Task { await send() }
+                } label: {
+                    Image(systemName: "paperplane.fill")
                 }
+                .disabled(busy || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            .sheet(isPresented: $showSettings) {
-                NavigationStack { SettingsView(settings: $settings) }
+            .padding()
+        }
+        .navigationTitle(convo.name)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("设置") { showSettings = true }
             }
-            .onChange(of: settings) { _, value in
-                value.save(to: .standard)
-                PhoneLink.shared.publish(value)
-                messages = MessageStore.load(model: value.model)
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") { inputFocused = false }
             }
-            .onAppear {
-                PhoneLink.shared.start()
-                messages = MessageStore.load(model: settings.model)
-            }
-            .onChange(of: messages.count) { _, _ in
-                MessageStore.save(messages, model: settings.model)
-            }
+        }
+        .sheet(isPresented: $showSettings) {
+            NavigationStack { ConversationSettingsView(convo: $convo) }
         }
     }
 
@@ -114,51 +127,63 @@ struct ContentView: View {
         guard !text.isEmpty else { return }
         draft = ""
         errorText = nil
-        messages.append(ChatMessage(role: .user, text: text))
+        convo.messages.append(ChatMessage(role: .user, text: text))
         busy = true
         defer { busy = false }
         do {
-            let reply = try await ChatClient(settings: settings).send(messages)
-            messages.append(ChatMessage(role: .assistant, text: reply))
+            var endpoint = EndpointSettings()
+            endpoint.baseURL = convo.endpoint.baseURL
+            endpoint.token = convo.endpoint.token
+            endpoint.model = convo.endpoint.model
+            let reply = try await ChatClient(settings: endpoint).send(convo.messages)
+            convo.messages.append(ChatMessage(role: .assistant, text: reply))
         } catch {
             errorText = error.localizedDescription
         }
     }
 }
 
-struct SettingsView: View {
-    @Binding var settings: EndpointSettings
+struct ConversationSettingsView: View {
+    @Binding var convo: Conversation
     @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
     @State private var base = ""
     @State private var token = ""
     @State private var model = ""
 
     var body: some View {
         Form {
+            Section("名称") {
+                TextField("比如 溯 / 阿壳", text: $name)
+            }
             Section("接口") {
                 TextField("https://…/v1", text: $base)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                SecureField("令牌（可留空）", text: $token)
+                SecureField("令牌", text: $token)
                 TextField("模型名（su / ake）", text: $model)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
             }
             Section {
                 Button("保存并返回") {
-                    settings = EndpointSettings(baseURL: base.trimmingCharacters(in: .whitespaces), token: token, model: model.isEmpty ? "ake" : model)
+                    convo.name = name.isEmpty ? convo.name : name
+                    convo.endpoint.baseURL = base.trimmingCharacters(in: .whitespaces)
+                    convo.endpoint.token = token
+                    convo.endpoint.model = model.isEmpty ? convo.endpoint.model : model
                     dismiss()
                 }
-                Text("地址填到 /v1 为止，模型名决定找哪条鱼。")
+                Text("每个对话可以填不同的地址和模型；地址填到 /v1 为止。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
         }
-        .navigationTitle("设置")
+        .navigationTitle("对话设置")
         .onAppear {
-            base = settings.baseURL
-            token = settings.token
-            model = settings.model
+            name = convo.name
+            base = convo.endpoint.baseURL
+            token = convo.endpoint.token
+            model = convo.endpoint.model
         }
     }
 }
