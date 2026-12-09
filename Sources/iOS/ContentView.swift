@@ -45,7 +45,23 @@ struct ConversationListView: View {
             .onChange(of: conversations) { _, value in
                 ConvoStore.save(value)
             }
+            .onAppear {
+                PhoneLink.shared.start()
+                publishToWatch()
+            }
+            .onChange(of: conversations.count) { _, _ in
+                publishToWatch()
+            }
         }
+    }
+    private func publishToWatch() {
+        guard let first = conversations.first else { return }
+        var endpoint = EndpointSettings()
+        endpoint.baseURL = first.endpoint.baseURL
+        endpoint.token = first.endpoint.token
+        endpoint.model = first.endpoint.model
+        endpoint.save(to: .standard)
+        PhoneLink.shared.publish(endpoint)
     }
 }
 
