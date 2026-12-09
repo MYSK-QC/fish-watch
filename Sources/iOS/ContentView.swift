@@ -57,6 +57,22 @@ struct ContentView: View {
             }
             .navigationTitle(settings.model)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu {
+                        ForEach(["su", "ake"], id: \.self) { name in
+                            Button(name == "su" ? "溯" : "阿壳") {
+                                settings.model = name
+                                settings.save(to: .standard)
+                                messages = MessageStore.load(model: name)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(settings.model == "su" ? "溯" : "阿壳")
+                            Image(systemName: "chevron.down").font(.caption2)
+                        }
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) { Button("设置") { showSettings = true } }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
