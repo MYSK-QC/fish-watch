@@ -26,6 +26,7 @@ struct ChatClient {
 
         let payload: [String: Any] = [
             "model": settings.model,
+            "client_msg_id": UUID().uuidString,
             "messages": messages.map { ["role": $0.role.rawValue, "content": $0.text] },
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)

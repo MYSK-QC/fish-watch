@@ -1,0 +1,282 @@
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { mkdir, readFile, appendFile, writeFile, rename, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const minute = 60_000;
+const day = 24 * 60 * minute;
+const maxBody = 1024 * 1024;
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function readOptional(path, fallback) {
+  try {
+    return await readFile(path, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return fallback;
+    throw error;
+  }
+}
+
+async function readBody(request) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > maxBody) {
+      request.resume();
+      throw new HttpError(413, 'Request body too large');
+    }
+    chunks.push(chunk);
+  }
+  try {
+    const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+  } catch {
+    // Invalid JSON and non-object bodies have the same response.
+  }
+  throw new HttpError(400, 'Expected a JSON object');
+}
+
+function json(response, status, body) {
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  response.end(JSON.stringify(body));
+}
+
+function completion(message) {
+  return {
+    id: message.msg_id,
+    object: 'chat.completion',
+    created: Math.floor(Date.parse(message.at) / 1000),
+    model: message.conversation,
+    choices: [{ index: 0, message: { role: 'assistant', content: message.text }, finish_reason: 'stop' }],
+  };
+}
+
+function sendCompletion(response, message, stream) {
+  const result = completion(message);
+  if (!stream) return json(response, 200, result);
+  const chunk = {
+    ...result,
+    object: 'chat.completion.chunk',
+    choices: [{ index: 0, delta: result.choices[0].message, finish_reason: 'stop' }],
+  };
+  response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' });
+  response.end('data: ' + JSON.stringify(chunk) + '\n\ndata: [DONE]\n\n');
+}
+
+function latestUserText(messages) {
+  if (!Array.isArray(messages)) throw new HttpError(400, 'messages must be an array');
+  const content = messages.findLast(message => message?.role === 'user')?.content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content) && content.length && content.every(part => part?.type === 'text' && typeof part.text === 'string')) {
+    return content.map(part => part.text).join('\n');
+  }
+  throw new HttpError(400, 'A user message with text content is required');
+}
+
+async function requestUpstream(fetchImpl, route, payload, userText) {
+  const upstream = new URL('http://127.0.0.1:' + route.port);
+  const options = { signal: AbortSignal.timeout(60_000), redirect: 'error' };
+  const openai = route.protocol === 'openai';
+  if (openai) {
+    upstream.pathname = '/v1/chat/completions';
+    const { client_msg_id, stream_options, ...body } = payload;
+    Object.assign(options, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(route.internalToken ? { Authorization: 'Bearer ' + route.internalToken } : {}),
+      },
+      body: JSON.stringify({ ...body, stream: false }),
+    });
+  } else {
+    upstream.pathname = '/aurabot/api/ext/watchapi/watch';
+    upstream.searchParams.set('text', userText);
+    upstream.searchParams.set('token', route.internalToken);
+  }
+  try {
+    const result = await fetchImpl(upstream, options);
+    if (!result.ok) throw new Error();
+    if (!openai && result.headers.get('content-type')?.startsWith('text/plain')) return await result.text();
+    const body = await result.json();
+    const value = openai
+      ? body?.choices?.[0]?.message?.content
+      : body?.answer ?? body?.text ?? body?.reply ?? body?.data?.text ?? body?.data?.reply ?? body?.data ?? body;
+    if (typeof value !== 'string') throw new Error();
+    return value;
+  } catch (error) {
+    if (error.name === 'TimeoutError') throw new HttpError(504, 'Upstream timed out');
+    throw new HttpError(502, 'Upstream request failed');
+  }
+}
+
+export async function createGateway(config, { fetchImpl = fetch, now = Date.now, baseDir = process.cwd() } = {}) {
+  const dataDir = resolve(baseDir, config.dataDir ?? './data');
+  const messageFile = join(dataDir, 'messages.jsonl');
+  const devicesFile = join(dataDir, 'devices.json');
+  const routes = new Map(config.routes.map(route => {
+    if (typeof route.id !== 'string' || !Number.isInteger(route.port) || route.port < 1 || route.port > 65535 ||
+        ![undefined, 'watchapi', 'openai'].includes(route.protocol) ||
+        (route.protocol !== 'openai' && typeof route.internalToken !== 'string')) {
+      throw new Error('Invalid route configuration');
+    }
+    return [route.id, route];
+  }));
+  const tokens = config.token.map(entry => {
+    if (typeof entry.id !== 'string' || !/^[a-f0-9]{64}$/i.test(entry.tokenHash)) {
+      throw new Error('Invalid device token configuration');
+    }
+    return { id: entry.id, hash: Buffer.from(entry.tokenHash, 'hex'), calls: [] };
+  });
+  if (new Set(tokens.map(token => token.id)).size !== tokens.length || routes.size !== config.routes.length) {
+    throw new Error('Duplicate configured ID');
+  }
+
+  await mkdir(dataDir, { recursive: true });
+  const messages = (await readOptional(messageFile, '')).split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
+  const devices = new Map(JSON.parse(await readOptional(devicesFile, '[]')).map(device => [device.device_id, device]));
+  const completed = new Map();
+  const pending = new Map();
+  const keyFor = (device, id) => JSON.stringify([device, id]);
+  for (const message of messages) {
+    if (message.role === 'assistant' && message.request) {
+      completed.set(keyFor(message.request.device, message.request.id), message);
+    }
+  }
+  let writeQueue = Promise.resolve();
+
+  function persist(operation) {
+    const next = writeQueue.then(operation);
+    writeQueue = next.catch(() => {});
+    return next;
+  }
+
+  function authenticate(request) {
+    const bearer = /^Bearer\s+(\S+)$/i.exec(request.headers.authorization ?? '');
+    const hash = bearer && createHash('sha256').update(bearer[1]).digest();
+    const token = hash && tokens.find(entry => timingSafeEqual(hash, entry.hash));
+    if (!token) throw new HttpError(401, 'Invalid device token');
+    const time = now();
+    token.calls = token.calls.filter(at => time - at < day);
+    if (token.calls.length >= 500 || token.calls.filter(at => time - at < minute).length >= 20) {
+      throw new HttpError(429, 'Rate limit exceeded');
+    }
+    token.calls.push(time);
+    return token;
+  }
+
+  async function generate(route, body, token) {
+    const userText = latestUserText(body.messages);
+    const answer = await requestUpstream(fetchImpl, route, body, userText);
+    return persist(async () => {
+      const at = new Date(now()).toISOString();
+      const user = { conversation: route.id, msg_id: randomUUID(), role: 'user', text: userText, at };
+      const assistant = {
+        conversation: route.id, msg_id: 'chatcmpl-' + randomUUID(), role: 'assistant', text: answer, at,
+        request: { device: token.id, id: body.client_msg_id },
+      };
+      await appendFile(messageFile, JSON.stringify(user) + '\n' + JSON.stringify(assistant) + '\n', 'utf8');
+      messages.push(user, assistant);
+      completed.set(keyFor(token.id, body.client_msg_id), assistant);
+      return assistant;
+    });
+  }
+
+  return createServer(async (request, response) => {
+    try {
+      const url = new URL(request.url, 'http://127.0.0.1');
+      const endpoint = request.method + ' ' + url.pathname;
+      switch (endpoint) {
+        case 'GET /health':
+          return json(response, 200, { ok: true, routes: routes.size });
+        case 'GET /v1/models':
+          return json(response, 200, {
+            object: 'list',
+            data: Array.from(routes.values(), ({ id, label }) => ({ id, object: 'model', created: 0, owned_by: 'fishwatch', label })),
+          });
+        case 'POST /v1/chat/completions': {
+          const token = authenticate(request);
+          const body = await readBody(request);
+          if (typeof body.client_msg_id !== 'string' || !body.client_msg_id.trim()) {
+            throw new HttpError(400, 'client_msg_id is required');
+          }
+          const route = routes.get(body.model);
+          if (!route) throw new HttpError(404, 'Unknown model');
+          const key = keyFor(token.id, body.client_msg_id);
+          let message = completed.get(key);
+          if (!message) {
+            let operation = pending.get(key);
+            if (!operation) {
+              operation = generate(route, body, token).finally(() => pending.delete(key));
+              pending.set(key, operation);
+            }
+            message = await operation;
+          }
+          return sendCompletion(response, message, body.stream === true);
+        }
+        case 'GET /messages': {
+          authenticate(request);
+          const model = url.searchParams.get('model');
+          if (model !== null && !routes.has(model)) throw new HttpError(404, 'Unknown model');
+          const selected = messages.filter(message => model === null || message.conversation === model);
+          const ordered = selected.sort((first, second) => first.at.localeCompare(second.at));
+          const since = url.searchParams.get('since');
+          const start = since === null ? 0 : ordered.findIndex(message => message.msg_id === since) + 1;
+          const page = ordered.slice(start, start + 200).map(({ request, ...message }) => message);
+          return json(response, 200, { messages: page });
+        }
+        case 'POST /devices': {
+          const token = authenticate(request);
+          const { device_id = token.id, apns_token, platform } = await readBody(request);
+          if (![device_id, apns_token, platform].every(value => typeof value === 'string' && value.trim())) {
+            throw new HttpError(400, 'device_id, apns_token and platform must be nonempty strings');
+          }
+          const device = { device_id, apns_token, platform };
+          await persist(async () => {
+            const next = new Map(devices).set(device_id, device);
+            const temporary = devicesFile + '.' + randomUUID() + '.tmp';
+            try {
+              await writeFile(temporary, JSON.stringify([...next.values()], null, 2) + '\n', { mode: 0o600 });
+              await rename(temporary, devicesFile);
+            } finally {
+              await rm(temporary, { force: true });
+            }
+            devices.set(device_id, device);
+          });
+          return json(response, 200, device);
+        }
+        default:
+          throw new HttpError(404, 'Unknown endpoint');
+      }
+    } catch (error) {
+      if (error instanceof HttpError) {
+        return json(response, error.status, { error: { message: error.message } });
+      }
+      console.error('Gateway request failed');
+      return json(response, 500, { error: { message: 'Internal server error' } });
+    }
+  });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try {
+    const configPath = resolve(process.argv[2] ?? fileURLToPath(new URL('./config.json', import.meta.url)));
+    const config = JSON.parse((await readFile(configPath, 'utf8')).replace(/^\uFEFF/, ''));
+    const server = await createGateway(config, { baseDir: dirname(configPath) });
+    server.on('error', () => {
+      console.error('Gateway could not listen on 127.0.0.1:18100');
+      process.exitCode = 1;
+    });
+    server.listen(18100, '127.0.0.1', () => console.log('Gateway listening on 127.0.0.1:18100'));
+  } catch {
+    console.error('Gateway startup failed. Check the configuration and data directory.');
+    process.exitCode = 1;
+  }
+}

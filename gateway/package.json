@@ -1,0 +1,6 @@
+{
+  "name": "fishwatch-gateway",
+  "private": true,
+  "engines": { "node": ">=20" },
+  "scripts": { "test": "node --test" }
+}

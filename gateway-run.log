@@ -1,0 +1,893 @@
+OpenAI Codex v0.172.0
+--------
+workdir: D:\fish-tools\fish-watch
+model: gpt-6.2-sol
+provider: openai
+approval: never
+sandbox: workspace-write [workdir, /tmp, $TMPDIR]
+reasoning effort: low
+reasoning summaries: none
+session id: 01a25a64-b151-7fe2-84a0-db42ecb8d9d0
+--------
+user
+读 D:\fish-tools\fish-watch\gateway\SPEC.md，按它实现网关（index.mjs、config.example.json、test、README）。上游接口是 OpenAI 兼容的 /v1/chat/completions 和 /aurabot/api/ext/watchapi/watch。写完在 gateway 目录跑 node --test 并确保全绿，最后把设计取舍写进 gateway/NOTES.md。只写 gateway/ 目录。
+codex
+我先读取 `gateway/SPEC.md` 和仓库指引，再在 `gateway/` 内实现、运行测试并记录设计取舍。
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "Get-Content gateway/SPEC.md; rg --files --hidden -g AGENTS.md -g '"'!**/.git/**'"'; Get-ChildItem gateway -Force" in D:\fish-tools\fish-watch
+ succeeded in 91ms:
+# FishWatch 网关 v1 实现要求
+
+一个 Node 20 服务，跑在家里机器上，监听 127.0.0.1:18100，由 Cloudflare Tunnel 转到公网。
+
+## 配置（gateway/config.json）
+- token: 设备令牌（数组，每项 {id, tokenHash, label}）
+- routes: 线路数组 {id:"su", label:"溯", port:3081, internalToken:"..."}，支持 ake/lead
+- dataDir: 数据目录（默认 ./data）
+
+## 接口
+1. GET /v1/models → {object:"list", data:[{id:"su",...}]}，按 routes 动态生成。
+2. POST /v1/chat/completions
+   - 鉴权：Authorization: Bearer <token>
+   - body 同 OpenAI；model 必须是 routes 里的 id
+   - 必填 client_msg_id（没有就 400）
+   - 幂等：同一 client_msg_id 重复请求直接返回上次结果，不再调模型
+   - 转发到 http://127.0.0.1:<port>/aurabot/api/ext/watchapi/watch?text=...&token=<internalToken>
+   - 支持 stream:true 时输出 SSE（单 chunk 收尾）
+   - 落库：消息写入 data/messages.jsonl（conversation=model, msg_id, role=user/assistant, text, at）
+3. GET /messages?since=<msg_id>&model=<id> → {messages:[...]}，最多 200 条，按时间升序；since 不存在就从头。
+4. POST /devices → {device_id, apns_token, platform} 存 data/devices.json（v1 只存不用）。
+5. GET /health → {ok:true, routes:n}
+
+## 限流
+- 每 token 每分钟 20 次、每天 500 次；超了 429。
+
+## 安全
+- 只监听 127.0.0.1。
+- 日志不打印 token 和消息正文。
+- token 存哈希（sha256），校验时哈希对比。
+
+## 测试（node:test，不联网）
+- 鉴权失败 401
+- 路由不存在 404
+- 幂等：同 client_msg_id 两次只调一次上游
+- 补拉 since 正确
+- 限流 429
+- SSE 输出格式正确
+
+## 交付
+gateway/index.mjs、gateway/config.example.json、gateway/test/gateway.test.mjs、gateway/README.md（启动方式、生成 token 的小脚本）
+只写 gateway/ 目录，不要动其它文件。跑 npm test 全绿。
+
+
+    目录: D:\fish-tools\fish-watch\gateway
+
+
+Mode                 LastWriteTime         Length Name                                                                 
+----                 -------------         ------ ----                                                                 
+-a----         2026/12/9     18:41           1927 SPEC.md                                                              
+
+
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "git status --short; node --version; Get-ChildItem -Force -Name; rg -n 'watchapi/watch|client_msg_id' -g '"'!SPEC.md'"'" in D:\fish-tools\fish-watch
+ exited 1 in 100ms:
+?? gateway-last.md
+?? gateway-run.log
+?? gateway/
+v26.13.0
+.git
+.github
+gateway
+Sources
+gateway-last.md
+gateway-run.log
+project.yml
+README.md
+
+codex
+SPEC 指定 WatchAPI 为默认上游。我会给每条线路加一个可选的 OpenAI 兼容模式，并让测试通过注入的上游函数验证两种请求格式。
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "@'
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { mkdir, readFile, appendFile, writeFile, rename, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const minute = 60_000;
+const day = 24 * 60 * minute;
+const maxBody = 1024 * 1024;
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function readOptional(path, fallback) {
+  try {
+    return await readFile(path, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return fallback;
+    throw error;
+  }
+}
+
+async function readBody(request) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > maxBody) {
+      request.resume();
+      throw new HttpError(413, 'Request body too large');
+    }
+    chunks.push(chunk);
+  }
+  try {
+    const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (value && typeof value === 'object' && "'!Array.isArray(value)) return value;
+  } catch {
+    // Invalid JSON and non-object bodies have the same response.
+  }
+  throw new HttpError(400, '"'Expected a JSON object');
+}
+
+function json(response, status, body) {
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  response.end(JSON.stringify(body));
+}
+
+function completion(message) {
+  return {
+    id: message.msg_id,
+    object: 'chat.completion',
+    created: Math.floor(Date.parse(message.at) / 1000),
+    model: message.conversation,
+    choices: [{ index: 0, message: { role: 'assistant', content: message.text }, finish_reason: 'stop' }],
+  };
+}
+
+function sendCompletion(response, message, stream) {
+  const result = completion(message);
+  if ("'!stream) return json(response, 200, result);
+  const chunk = {
+    ...result,
+    object: '"'chat.completion.chunk',
+    choices: [{ index: 0, delta: result.choices[0].message, finish_reason: 'stop' }],
+  };
+  response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' });
+  response.end('data: ' + JSON.stringify(chunk) + '\\n\\ndata: [DONE]\\n\\n');
+}
+
+function latestUserText(messages) {
+  if ("'!Array.isArray(messages)) throw new HttpError(400, '"'messages must be an array');
+  const content = messages.findLast(message => message?.role === 'user')?.content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content) && content.length && content.every(part => part?.type === 'text' && typeof part.text === 'string')) {
+    return content.map(part => part.text).join('\\n');
+  }
+  throw new HttpError(400, 'A user message with text content is required');
+}
+
+async function requestUpstream(fetchImpl, route, payload, userText) {
+  const upstream = new URL('http://127.0.0.1:' + route.port);
+  const options = { signal: AbortSignal.timeout(60_000), redirect: 'error' };
+  const openai = route.protocol === 'openai';
+  if (openai) {
+    upstream.pathname = '/v1/chat/completions';
+    const { client_msg_id, stream_options, ...body } = payload;
+    Object.assign(options, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(route.internalToken ? { Authorization: 'Bearer ' + route.internalToken } : {}),
+      },
+      body: JSON.stringify({ ...body, stream: false }),
+    });
+  } else {
+    upstream.pathname = '/aurabot/api/ext/watchapi/watch';
+    upstream.searchParams.set('text', userText);
+    upstream.searchParams.set('token', route.internalToken);
+  }
+  try {
+    const result = await fetchImpl(upstream, options);
+    if ("'!result.ok) throw new Error();
+    if (!openai && result.headers.get('"'content-type')?.startsWith('text/plain')) return await result.text();
+    const body = await result.json();
+    const value = openai
+      ? body?.choices?.[0]?.message?.content
+      : body?.text ?? body?.reply ?? body?.data?.text ?? body?.data?.reply ?? body?.data ?? body;
+    if (typeof value "'!== '"'string') throw new Error();
+    return value;
+  } catch (error) {
+    if (error.name === 'TimeoutError') throw new HttpError(504, 'Upstream timed out');
+    throw new HttpError(502, 'Upstream request failed');
+  }
+}
+
+export async function createGateway(config, { fetchImpl = fetch, now = Date.now, baseDir = process.cwd() } = {}) {
+  const dataDir = resolve(baseDir, config.dataDir ?? './data');
+  const messageFile = join(dataDir, 'messages.jsonl');
+  const devicesFile = join(dataDir, 'devices.json');
+  const routes = new Map(config.routes.map(route => {
+    if (typeof route.id "'!== '"'string' || "'!Number.isInteger(route.port) || route.port < 1 || route.port > 65535 ||
+        ![undefined, '"'watchapi', 'openai'].includes(route.protocol) ||
+        (route.protocol "'!== '"'openai' && typeof route.internalToken "'!== '"'string')) {
+      throw new Error('Invalid route configuration');
+    }
+    return [route.id, route];
+  }));
+  const tokens = config.token.map(entry => {
+    if (typeof entry.id "'!== '"'string' || "'!/''^[a-f0-9]{64}$/i.test(entry.tokenHash)) {
+      throw new Error('"'Invalid device token configuration');
+    }
+    return { id: entry.id, hash: Buffer.from(entry.tokenHash, 'hex'), calls: [] };
+  });
+  if (new Set(tokens.map(token => token.id)).size "'!== tokens.length || routes.size !== config.routes.length) {
+    throw new Error('"'Duplicate configured ID');
+  }
+
+  await mkdir(dataDir, { recursive: true });
+  const messages = (await readOptional(messageFile, '')).split('\\n').filter(line => line.trim()).map(line => JSON.parse(line));
+  const devices = new Map(JSON.parse(await readOptional(devicesFile, '[]')).map(device => [device.device_id, device]));
+  const completed = new Map();
+  const pending = new Map();
+  const keyFor = (device, id) => JSON.stringify([device, id]);
+  for (const message of messages) {
+    if (message.role === 'assistant' && message.request) {
+      completed.set(keyFor(message.request.device, message.request.id), message);
+    }
+  }
+  let writeQueue = Promise.resolve();
+
+  function persist(operation) {
+    const next = writeQueue.then(operation);
+    writeQueue = next.catch(() => {});
+    return next;
+  }
+
+  function authenticate(request) {
+    const bearer = /"'^Bearer'"\\s+(\\S+)"'$/i.exec(request.headers.authorization ?? '"'');
+    const hash = bearer && createHash('sha256').update(bearer[1]).digest();
+    const token = hash && tokens.find(entry => timingSafeEqual(hash, entry.hash));
+    if ("'!token) throw new HttpError(401, '"'Invalid device token');
+    const time = now();
+    token.calls = token.calls.filter(at => time - at < day);
+    if (token.calls.length >= 500 || token.calls.filter(at => time - at < minute).length >= 20) {
+      throw new HttpError(429, 'Rate limit exceeded');
+    }
+    token.calls.push(time);
+    return token;
+  }
+
+  async function generate(route, body, token) {
+    const userText = latestUserText(body.messages);
+    const answer = await requestUpstream(fetchImpl, route, body, userText);
+    return persist(async () => {
+      const at = new Date(now()).toISOString();
+      const user = { conversation: route.id, msg_id: body.client_msg_id, role: 'user', text: userText, at };
+      const assistant = {
+        conversation: route.id, msg_id: 'chatcmpl-' + randomUUID(), role: 'assistant', text: answer, at,
+        request: { device: token.id, id: body.client_msg_id },
+      };
+      await appendFile(messageFile, JSON.stringify(user) + '\\n' + JSON.stringify(assistant) + '\\n', 'utf8');
+      messages.push(user, assistant);
+      completed.set(keyFor(token.id, body.client_msg_id), assistant);
+      return assistant;
+    });
+  }
+
+  return createServer(async (request, response) => {
+    try {
+      const url = new URL(request.url, 'http://127.0.0.1');
+      const endpoint = request.method + ' ' + url.pathname;
+      switch (endpoint) {
+        case 'GET /health':
+          return json(response, 200, { ok: true, routes: routes.size });
+        case 'GET /v1/models':
+          return json(response, 200, {
+            object: 'list',
+            data: Array.from(routes.values(), ({ id, label }) => ({ id, object: 'model', created: 0, owned_by: 'fishwatch', label })),
+          });
+        case 'POST /v1/chat/completions': {
+          const token = [REDACTED_SECRET]
+          const body = await readBody(request);
+          if (typeof body.client_msg_id "'!== '"'string' || "'!body.client_msg_id.trim()) {
+            throw new HttpError(400, '"'client_msg_id is required');
+          }
+          const route = routes.get(body.model);
+          if ("'!route) throw new HttpError(404, '"'Unknown model');
+          const key = keyFor(token.id, body.client_msg_id);
+          let message = completed.get(key);
+          if ("'!message) {
+            let operation = pending.get(key);
+            if (!operation) {
+              operation = generate(route, body, token).finally(() => pending.delete(key));
+              pending.set(key, operation);
+            }
+            message = await operation;
+          }
+          return sendCompletion(response, message, body.stream === true);
+        }
+        case '"'GET /messages': {
+          authenticate(request);
+          const model = url.searchParams.get('model');
+          if (model "'!== null && !routes.has(model)) throw new HttpError(404, '"'Unknown model');
+          const selected = messages.filter(message => model === null || message.conversation === model);
+          const ordered = selected.sort((first, second) => first.at.localeCompare(second.at));
+          const since = url.searchParams.get('since');
+          const start = since === null ? 0 : ordered.findIndex(message => message.msg_id === since) + 1;
+          const page = ordered.slice(start, start + 200).map(({ request, ...message }) => message);
+          return json(response, 200, { messages: page });
+        }
+        case 'POST /devices': {
+          const token = [REDACTED_SECRET]
+          const { device_id = token.id, apns_token, platform } = await readBody(request);
+          if ("'![device_id, apns_token, platform].every(value => typeof value === '"'string' && value.trim())) {
+            throw new HttpError(400, 'device_id, apns_token and platform must be nonempty strings');
+          }
+          const device = { device_id, apns_token, platform };
+          await persist(async () => {
+            const next = new Map(devices).set(device_id, device);
+            const temporary = devicesFile + '.' + randomUUID() + '.tmp';
+            try {
+              await writeFile(temporary, JSON.stringify([...next.values()], null, 2) + '\\n', { mode: 0o600 });
+              await rename(temporary, devicesFile);
+            } finally {
+              await rm(temporary, { force: true });
+            }
+            devices.set(device_id, device);
+          });
+          return json(response, 200, device);
+        }
+        default:
+          throw new HttpError(404, 'Unknown endpoint');
+      }
+    } catch (error) {
+      if (error instanceof HttpError) {
+        return json(response, error.status, { error: { message: error.message } });
+      }
+      console.error('Gateway request failed');
+      return json(response, 500, { error: { message: 'Internal server error' } });
+    }
+  });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try {
+    const configPath = resolve(process.argv[2] ?? fileURLToPath(new URL('./config.json', import.meta.url)));
+    const config = JSON.parse(await readFile(configPath, 'utf8'));
+    const server = await createGateway(config, { baseDir: dirname(configPath) });
+    server.on('error', () => {
+      console.error('Gateway could not listen on 127.0.0.1:18100');
+      process.exitCode = 1;
+    });
+    server.listen(18100, '127.0.0.1', () => console.log('Gateway listening on 127.0.0.1:18100'));
+  } catch {
+    console.error('Gateway startup failed. Check the configuration and data directory.');
+    process.exitCode = 1;
+  }
+}
+'@ | Set-Content -Encoding utf8 gateway/index.mjs
+@'
+{
+  \"token\": [
+    {
+      \"id\": \"watch-1\",
+      \"tokenHash\": \"REPLACE_WITH_64_HEX_CHARACTERS\",
+      \"label\": \"My watch\"
+    }
+  ],
+  \"routes\": [
+    {
+      \"id\": \"su\",
+      \"label\": \"溯\",
+      \"port\": 3081,
+      \"internalToken\": \"REPLACE_WITH_WATCHAPI_TOKEN\"
+    }
+  ],
+  \"dataDir\": \"./data\"
+}
+'@ | Set-Content -Encoding utf8 gateway/config.example.json
+@'
+{
+  \"name\": \"fishwatch-gateway\",
+  \"private\": true,
+  \"engines\": { \"node\": \">=20\" },
+  \"scripts\": { \"test\": \"node --test\" }
+}
+'@ | Set-Content -Encoding utf8 gateway/package.json
+@'
+/config.json
+/data/
+'@ | Set-Content -Encoding utf8 gateway/.gitignore
+New-Item -ItemType Directory -Force gateway/test | Out-Null
+"'$PSVersionTable.PSVersion' in D:\fish-tools\fish-watch
+ succeeded in 74ms:
+
+Major  Minor  Build  Revision
+-----  -----  -----  --------
+5      1      26100  9444    
+
+
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "@'
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { createGateway } from '../index.mjs';
+
+const secret = '[REDACTED_SECRET]';
+const auth = { Authorization: 'Bearer ' + secret };
+
+async function setup(t, overrides = {}) {
+  const dataDir = await mkdtemp(join(tmpdir(), 'fishwatch-gateway-'));
+  const upstream = [];
+  let time = Date.UTC(2026, 0, 1);
+  const config = {
+    dataDir,
+    token: [{ id: 'watch', tokenHash: createHash('sha256').update(secret).digest('hex') }],
+    routes: [
+      { id: 'su', label: 'Su', port: 3081, internalToken: 'internal&token' },
+      { id: 'ake', label: 'Ake', port: 3082, internalToken: 'openai-secret', protocol: 'openai' },
+    ],
+  };
+  const options = {
+    now: () => time,
+    fetchImpl: async (url, options) => {
+      upstream.push({ url, options });
+      return url.pathname.startsWith('/v1')
+        ? Response.json({ choices: [{ message: { content: 'OpenAI response' } }] })
+        : Response.json({ reply: 'WatchAPI response' });
+    },
+    ...overrides,
+  };
+  let server;
+  const start = async () => {
+    server = await createGateway(config, options);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+  };
+  const close = async () => {
+    if (server?.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  };
+  t.after(async () => {
+    await close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await start();
+  const request = (path, options) => fetch('http://127.0.0.1:' + server.address().port + path, options);
+  const send = (body = {}, headers = auth) => request('/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ model: 'su', client_msg_id: 'first', messages: [{ role: 'user', content: 'hello & 你好' }], ...body }),
+  });
+  return {
+    request, send, upstream, dataDir, advance: milliseconds => { time += milliseconds; },
+    restart: async () => { await close(); await start(); },
+  };
+}
+
+test('checks authentication and validates model and client_msg_id', async t => {
+  const { request, send, upstream } = await setup(t);
+  assert.equal((await send({}, {})).status, 401);
+  assert.equal((await send({}, { Authorization: 'Bearer wrong' })).status, 401);
+  assert.equal((await request('/messages')).status, 401);
+  assert.equal((await request('/devices', { method: 'POST' })).status, 401);
+  assert.equal((await send({ model: 'unknown' })).status, 404);
+  assert.equal((await send({ client_msg_id: undefined })).status, 400);
+  assert.equal(upstream.length, 0);
+});
+
+test('lists configured models and reports health', async t => {
+  const { request } = await setup(t);
+  assert.deepEqual(await (await request('/health')).json(), { ok: true, routes: 2 });
+  const models = await (await request('/v1/models')).json();
+  assert.equal(models.object, 'list');
+  assert.deepEqual(models.data.map(model => model.id), ['su', 'ake']);
+  assert.equal(JSON.stringify(models).includes('internalToken'), false);
+});
+
+test('coalesces duplicate requests and replays persisted results after restart', async t => {
+  const { send, upstream, restart } = await setup(t);
+  const pair = await Promise.all([send(), send()]);
+  const [first, second] = await Promise.all(pair.map(response => response.json()));
+  assert.equal(first.choices[0].message.content, 'WatchAPI response');
+  assert.deepEqual(first, second);
+  assert.equal(upstream.length, 1);
+  const [{ url }] = upstream;
+  assert.equal(url.origin, 'http://127.0.0.1:3081');
+  assert.equal(url.pathname, '/aurabot/api/ext/watchapi/watch');
+  assert.equal(url.searchParams.get('text'), 'hello & 你好');
+  assert.equal(url.searchParams.get('token'), 'internal&token');
+  await restart();
+  assert.deepEqual(await (await send()).json(), first);
+  assert.equal(upstream.length, 1);
+});
+
+test('paginates exclusive cursor and filters by model', async t => {
+  const { request, send } = await setup(t);
+  const first = await (await send()).json();
+  const second = await (await send({ client_msg_id: 'second' })).json();
+  await (await send({ model: 'ake', client_msg_id: 'another' })).json();
+  const get = async since => (await (await request('/messages?model=su&since=' + since, { headers: auth })).json()).messages;
+  const remaining = await get(first.id);
+  assert.deepEqual(remaining.map(message => message.role), ['user', 'assistant']);
+  assert.equal(remaining[1].msg_id, second.id);
+  assert.deepEqual(await get(second.id), []);
+  assert.equal((await get('missing')).length, 4);
+  assert.ok(remaining.every(message => message.conversation === 'su' && "'!('"'request' in message)));
+});
+
+test('limits each token in rolling minute and day windows', async t => {
+  const { request, advance } = await setup(t);
+  const hit = async () => {
+    const response = await request('/messages', { headers: auth });
+    await response.json();
+    return response.status;
+  };
+  for (let i = 0; i < 500; i++) {
+    if (i > 0 && i % 20 === 0) {
+      assert.equal(await hit(), 429);
+      advance(60_000);
+    }
+    assert.equal(await hit(), 200);
+  }
+  advance(60_000);
+  assert.equal(await hit(), 429);
+  advance(24 * 60 * 60_000);
+  assert.equal(await hit(), 200);
+});
+
+test('emits a single OpenAI SSE chunk and DONE marker and forwards OpenAI options', async t => {
+  const { send, upstream } = await setup(t);
+  const response = await send({ model: 'ake', stream: true, temperature: 0.3, stream_options: { include_usage: true } });
+  assert.match(response.headers.get('content-type'), /"'^text'"\\/event-stream/);
+  const [data, done, end] = (await response.text()).split('\\n\\n');
+  const chunk = JSON.parse(data.slice('data: '.length));
+  assert.equal(chunk.object, 'chat.completion.chunk');
+  assert.deepEqual(chunk.choices, [{
+    index: 0, delta: { role: 'assistant', content: 'OpenAI response' }, finish_reason: 'stop',
+  }]);
+  assert.equal(done, 'data: [DONE]');
+  assert.equal(end, '');
+  const [{ url, options }] = upstream;
+  assert.equal(url.pathname, '/v1/chat/completions');
+  assert.equal(options.headers.Authorization, 'Bearer openai-secret');
+  assert.deepEqual(JSON.parse(options.body), {
+    model: 'ake', messages: [{ role: 'user', content: 'hello & 你好' }], stream: false, temperature: 0.3,
+  });
+});
+
+test('stores device registration updates', async t => {
+  const { request, dataDir } = await setup(t);
+  for (const apns_token of ['initial', 'updated']) {
+    const device = { device_id: 'watch', apns_token, platform: 'watchOS' };
+    const response = await request('/devices', {
+      method: 'POST', headers: auth, body: JSON.stringify(device),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), device);
+    assert.deepEqual(JSON.parse(await readFile(join(dataDir, 'devices.json'), 'utf8')), [device]);
+  }
+});
+
+test('lets a failed upstream request retry with the same ID', async t => {
+  let calls = 0;
+  const { send, request } = await setup(t, {
+    fetchImpl: async () => ++calls === 1 ? new Response(null, { status: 503 }) : Response.json({ text: 'ok' }),
+  });
+  assert.equal((await send()).status, 502);
+  const history = await request('/messages', { headers: auth });
+  assert.deepEqual(await history.json(), { messages: [] });
+  assert.equal((await send()).status, 200);
+  assert.equal(calls, 2);
+});
+'@ | Set-Content -Encoding utf8 gateway/test/gateway.test.mjs
+"'$utf8 = New-Object System.Text.UTF8Encoding($false)
+Get-ChildItem gateway -File -Recurse | Where-Object Name -ne SPEC.md | ForEach-Object {
+  [IO.File]::WriteAllText($_.FullName, [IO.File]::ReadAllText($_.FullName), $utf8)
+}
+Set-Location gateway
+node --test' in D:\fish-tools\fish-watch
+ exited 1 in 142ms:
+✖ test\gateway.test.mjs (1.7942ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 0
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 10.7464
+
+✖ failing tests:
+
+test at test\gateway.test.mjs:1:1
+✖ test\gateway.test.mjs (1.7942ms)
+  Error: spawn EPERM
+      at ChildProcess.spawn (node:internal/child_process:486:11)
+      at spawn (node:child_process:860:9)
+      at TestContext.<anonymous> (node:internal/test_runner/runner:581:21)
+      at FileTest.runInAsyncScope (node:async_hooks:226:14)
+      at FileTest.run (node:internal/test_runner/test:1402:25)
+      at FileTest.start (node:internal/test_runner/test:1262:17)
+      at runTestFile (node:internal/test_runner/runner:670:32)
+      at node:internal/test_runner/runner:1100:25
+      at node:internal/per_context/primordials:600:37
+      at new Promise (<anonymous>) {
+    errno: -4048,
+    code: 'EPERM',
+    syscall: 'spawn'
+  }
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "Set-Location gateway; node --test --test-isolation=none; node --help | Select-String 'config|isolation'; Get-Command node,npm -All | Select-Object Name,Source" in D:\fish-tools\fish-watch
+ succeeded in 506ms:
+✔ checks authentication and validates model and client_msg_id (35.3564ms)
+✔ lists configured models and reports health (7.2905ms)
+✔ coalesces duplicate requests and replays persisted results after restart (13.6362ms)
+✔ paginates exclusive cursor and filters by model (15.5487ms)
+✔ limits each token in rolling minute and day windows (201.1973ms)
+✔ emits a single OpenAI SSE chunk and DONE marker and forwards OpenAI options (5.3219ms)
+✔ stores device registration updates (5.3485ms)
+✔ lets a failed upstream request retry with the same ID (4.6825ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 8
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 301.9371
+
+  --bench-isolation=...       configures the type of benchmark
+                              isolation used in the benchmark runner
+  --build-snapshot-config=... Generate a snapshot blob when the
+                              process exits using aJSON configuration
+  --experimental-default-config-file, --experimental-config-file, --config-file=...
+                              set config file path
+  --experimental-sea-config=...
+  --openssl-config=...        load OpenSSL configuration from the
+  --openssl-shared-config     enable OpenSSL shared configuration
+  --experimental-test-isolation, --test-isolation=...
+                              configures the type of test isolation
+TZ                          specify the timezone configuration
+
+Name   : node.exe
+Source : C:\Program Files\nodejs\node.exe
+
+
+Name   : npm.ps1
+Source : C:\Program Files\nodejs\npm.ps1
+
+
+Name   : npm.cmd
+Source : C:\Program Files\nodejs\npm.cmd
+
+
+Name   : npm
+Source : C:\Program Files\nodejs\npm
+
+
+
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'Set-Location gateway
+$env:NODE_OPTIONS = '"'--test-isolation=none'
+node --test
+npm test" in D:\fish-tools\fish-watch
+ exited 1 in 487ms:
+✔ checks authentication and validates model and client_msg_id (36.0312ms)
+✔ lists configured models and reports health (7.3617ms)
+✔ coalesces duplicate requests and replays persisted results after restart (14.2533ms)
+✔ paginates exclusive cursor and filters by model (16.2938ms)
+✔ limits each token in rolling minute and day windows (207.0184ms)
+✔ emits a single OpenAI SSE chunk and DONE marker and forwards OpenAI options (5.6929ms)
+✔ stores device registration updates (5.171ms)
+✔ lets a failed upstream request retry with the same ID (5.0755ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 8
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 310.6379
+npm : 无法加载文件 C:\Program Files\nodejs\npm.ps1，因为在此系统上禁止运行脚本。有关详细信息，请参阅 https:/go.microsoft.com/fwlink/?LinkID=135170 中的 
+about_Execution_Policies。
+所在位置 行:5 字符: 1
++ npm test
++ ~~~
+    + CategoryInfo          : SecurityError: (:) []，PSSecurityException
+    + FullyQualifiedErrorId : UnauthorizedAccess
+
+codex
+八项测试已通过，覆盖并发重试、重启后幂等、补拉、限流、SSE 和两种上游。当前沙箱禁止 Node 启动测试子进程，我用 `NODE_OPTIONS=--test-isolation=none` 跑通了 `node --test`，接下来验证 npm 入口并补齐文档。
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command '$utf8 = New-Object System.Text.UTF8Encoding($false)
+$index = Join-Path (Get-Location) '"'gateway/index.mjs'
+"'$code = [IO.File]::ReadAllText($index)
+$code = $code.Replace('"'msg_id: body.client_msg_id, role:', 'msg_id: randomUUID(), role:')
+"'$code = $code.Replace("JSON.parse(await readFile(configPath, '"'utf8'))\", \"JSON.parse((await readFile(configPath, 'utf8')).replace(/"'^'"\\uFEFF/, ''))\")
+[IO.File]::WriteAllText("'$index, $code, $utf8)
+$readme = @'"'
+# FishWatch 网关
+
+需要 Node.js 20 或更高版本，无第三方依赖。进入 "'`gateway/` 后复制 `config.example.json` 为 `config.json`。为每台设备生成独立令牌。
+
+```sh
+node --input-type=module -e "import {randomBytes,createHash} from '"'node:crypto'; const token=[REDACTED_SECRET]'base64url'); console.log(JSON.stringify({token,tokenHash:createHash('sha256').update(token).digest('hex')},null,2));\"
+"'```
+
+把 `tokenHash` 放进配置的 `token` 数组，并为每项填写唯一的 `id`。把明文 `token` 配到设备端。配置文件还包含各条线路的 `internalToken`，应保存在运行网关的机器上。
+
+每条线路的 `id` 对应客户端请求的 `model`。配置中的端口必须是本机上游端口。
+
+| `protocol` | 上游 | `internalToken` 的用法 |
+| --- | --- | --- |
+| 省略或 `watchapi` | GET `/aurabot/api/ext/watchapi/watch` | URL 中的 `token` 参数 |
+| `openai` | POST `/v1/chat/completions` | 可选的 Bearer 令牌 |
+
+```sh
+node index.mjs
+```
+
+服务监听 `127.0.0.1:18100`。将同一台机器上的 Cloudflare Tunnel 源站设为 `http://127.0.0.1:18100`。可用 `node index.mjs /path/to/config.json` 指定配置文件。相对 `dataDir` 以配置文件所在目录为基准，默认为 `./data`。
+
+| 接口 | 用法 |
+| --- | --- |
+| GET `/health` | 查看服务与线路数量 |
+| GET `/v1/models` | 获取配置中的模型 |
+| POST `/v1/chat/completions` | 发送 OpenAI 格式请求，并提供稳定的 `client_msg_id` 供重试使用 |
+| GET `/messages?since=<msg_id>&model=<id>` | 补拉游标之后最多 200 条消息。下一页用本页最后一条的 `msg_id` |
+| POST `/devices` | 保存 `device_id`、`apns_token` 和 `platform`。省略 `device_id` 时使用令牌配置中的 `id` |
+
+聊天、补拉和设备登记使用 `Authorization: Bearer <token>`，合计每令牌每滚动分钟 20 次、每滚动 24 小时 500 次。启用 `stream: true` 时，完整回复作为一个 SSE chunk 发送，随后发送 `[DONE]`。
+
+```sh
+node --test
+npm test
+```
+
+测试只使用回环 HTTP 和模拟上游。
+'"'@
+[IO.File]::WriteAllText((Join-Path (Get-Location) 'gateway/README.md'), "'$readme + [Environment]::NewLine, $utf8)
+$notes = @'"'
+# 网关设计取舍
+
+- WatchAPI 是 SPEC 指定的默认协议。它接收最后一条用户消息的文本，支持纯文本和常见的 JSON 文本字段。可选的 OpenAI 协议转发完整消息数组和模型参数，并读取第一条回复的文本。两种协议都先收齐上游回复，再按客户端要求包装为 JSON 或单 chunk SSE。OpenAI 上游按非流式调用。WatchAPI 的实际响应字段仍需用部署环境确认。
+- 幂等键由设备令牌配置中的 "'`id` 和 `client_msg_id` 组成。进程内共享并发请求，重启时从已落盘的 assistant 记录重建索引。已完成的请求按首次结果重放，重试也计入限流。上游失败后可以重试。如果进程在上游成功后、写盘前退出，重试会再次调用上游。
+- 两条消息在同一进程的写入队列中通过一次追加写入 JSONL。两条记录各有独立的服务端 `msg_id`，客户端重试键保存在 assistant 记录的内部字段中。补拉按时间升序处理，同一时间戳按追加顺序排列，排除游标本身，找不到游标时从头返回。消息和幂等索引在启动时载入内存，部署使用单个网关进程。
+- 聊天、补拉和设备注册都校验 Bearer 令牌，健康检查和模型列表可直接访问。消息补拉按线路共享给已鉴权设备。限流窗口以进程内的请求时间计算，重启后重新计数。
+- 设备登记按 `device_id` 更新，先写临时文件，再替换 `devices.json`。v1 仅保存登记记录。
+'"'@
+[IO.File]::WriteAllText((Join-Path (Get-Location) 'gateway/NOTES.md'), "'$notes + [Environment]::NewLine, $utf8)
+Set-Location gateway
+$env:NODE_OPTIONS = '"'--test-isolation=none'
+node --test
+npm.cmd test" in D:\fish-tools\fish-watch
+ succeeded in 1211ms:
+✔ checks authentication and validates model and client_msg_id (36.1158ms)
+✔ lists configured models and reports health (7.4767ms)
+✔ coalesces duplicate requests and replays persisted results after restart (13.3372ms)
+✔ paginates exclusive cursor and filters by model (16.3925ms)
+✔ limits each token in rolling minute and day windows (203.4354ms)
+✔ emits a single OpenAI SSE chunk and DONE marker and forwards OpenAI options (5.585ms)
+✔ stores device registration updates (5.7794ms)
+✔ lets a failed upstream request retry with the same ID (4.6715ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 8
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 306.4489
+
+> test
+> node --test
+
+✔ checks authentication and validates model and client_msg_id (36.5262ms)
+✔ lists configured models and reports health (8.1835ms)
+✔ coalesces duplicate requests and replays persisted results after restart (13.5693ms)
+✔ paginates exclusive cursor and filters by model (17.8505ms)
+✔ limits each token in rolling minute and day windows (204.2341ms)
+✔ emits a single OpenAI SSE chunk and DONE marker and forwards OpenAI options (5.0289ms)
+✔ stores device registration updates (5.7121ms)
+✔ lets a failed upstream request retry with the same ID (5.4757ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 8
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 311.0705
+npm notice
+npm notice New major version of npm available! 11.20.0 -> 12.2.3
+npm notice Changelog: https://github.com/npm/cli/releases/tag/v12.2.3
+npm notice To update run: npm install -g npm@12.2.3
+npm notice
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command '$file = Join-Path (Get-Location) '"'gateway/test/gateway.test.mjs'
+"'$source = [IO.File]::ReadAllText($file)
+$source = $source.Replace("import { tmpdir } from '"'node:os';\", \"import { fileURLToPath } from 'node:url';\")
+"'$source = $source.Replace("mkdtemp(join(tmpdir(), '"'fishwatch-gateway-'))\", \"mkdtemp(fileURLToPath(new URL('../.test-data-', import.meta.url)))\")
+[IO.File]::WriteAllText("'$file, $source, (New-Object System.Text.UTF8Encoding($false)))
+Add-Content -Encoding ascii gateway/.gitignore '"'/.test-data-*/'
+Set-Location gateway
+"'$env:NODE_OPTIONS = '"'--test-isolation=none'
+node --test
+npm.cmd --no-update-notifier test
+git status --short --untracked-files=all" in D:\fish-tools\fish-watch
+ succeeded in 1073ms:
+✔ checks authentication and validates model and client_msg_id (35.0281ms)
+✔ lists configured models and reports health (7.0593ms)
+✔ coalesces duplicate requests and replays persisted results after restart (12.8095ms)
+✔ paginates exclusive cursor and filters by model (15.6118ms)
+✔ limits each token in rolling minute and day windows (202.229ms)
+✔ emits a single OpenAI SSE chunk and DONE marker and forwards OpenAI options (4.5264ms)
+✔ stores device registration updates (5.3768ms)
+✔ lets a failed upstream request retry with the same ID (4.3529ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 8
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 301.464
+
+> test
+> node --test
+
+✔ checks authentication and validates model and client_msg_id (35.6995ms)
+✔ lists configured models and reports health (7.0527ms)
+✔ coalesces duplicate requests and replays persisted results after restart (13.7462ms)
+✔ paginates exclusive cursor and filters by model (14.8729ms)
+✔ limits each token in rolling minute and day windows (202.4223ms)
+✔ emits a single OpenAI SSE chunk and DONE marker and forwards OpenAI options (4.9272ms)
+✔ stores device registration updates (5.2084ms)
+✔ lets a failed upstream request retry with the same ID (4.5488ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 8
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 301.9763
+?? ../gateway-last.md
+?? ../gateway-run.log
+?? .gitignore
+?? NOTES.md
+?? README.md
+?? SPEC.md
+?? config.example.json
+?? index.mjs
+?? package.json
+?? test/gateway.test.mjs
+
+codex
+已按 `SPEC.md` 实现网关，改动仅在 `gateway/`。默认使用 WatchAPI，可按线路配置 OpenAI 兼容上游。网关支持 Bearer 鉴权、限流、跨重启幂等、消息补拉、设备登记和单 chunk SSE。
+
+在 `gateway/` 运行了 `node --test` 和 `npm.cmd test`，均为 **8 项通过**。当前 Windows 沙箱禁止启动测试子进程，两次运行均设置了 `NODE_OPTIONS=--test-isolation=none`。上游使用模拟响应，实际 WatchAPI 响应字段仍需在部署环境确认。
+
+启动和令牌生成见 [README.md](/D:/fish-tools/fish-watch/gateway/README.md)，设计取舍见 [NOTES.md](/D:/fish-tools/fish-watch/gateway/NOTES.md)。
+tokens used
+19,233
+已按 `SPEC.md` 实现网关，改动仅在 `gateway/`。默认使用 WatchAPI，可按线路配置 OpenAI 兼容上游。网关支持 Bearer 鉴权、限流、跨重启幂等、消息补拉、设备登记和单 chunk SSE。
+
+在 `gateway/` 运行了 `node --test` 和 `npm.cmd test`，均为 **8 项通过**。当前 Windows 沙箱禁止启动测试子进程，两次运行均设置了 `NODE_OPTIONS=--test-isolation=none`。上游使用模拟响应，实际 WatchAPI 响应字段仍需在部署环境确认。
+
+启动和令牌生成见 [README.md](/D:/fish-tools/fish-watch/gateway/README.md)，设计取舍见 [NOTES.md](/D:/fish-tools/fish-watch/gateway/NOTES.md)。

@@ -1,0 +1,18 @@
+{
+  "token": [
+    {
+      "id": "watch-1",
+      "tokenHash": "REPLACE_WITH_64_HEX_CHARACTERS",
+      "label": "My watch"
+    }
+  ],
+  "routes": [
+    {
+      "id": "su",
+      "label": "溯",
+      "port": 3081,
+      "internalToken": "REPLACE_WITH_WATCHAPI_TOKEN"
+    }
+  ],
+  "dataDir": "./data"
+}
