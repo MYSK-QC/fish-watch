@@ -24,7 +24,7 @@ targets:
       - target: FishWatchWatch
         embed: true
   FishWatchWatch:
-    type: application.watchapp2
+    type: application
     platform: watchOS
     sources: [Sources/Watch, Sources/Shared]
     settings:
