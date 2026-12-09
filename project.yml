@@ -29,7 +29,7 @@ targets:
     sources: [Sources/Watch, Sources/Shared]
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.mysk.fishwatch.watchkitapp
+        PRODUCT_BUNDLE_IDENTIFIER: com.mysk.fishwatch.5686A64T4X.watchkitapp
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_WKWatchOnly: NO
         INFOPLIST_KEY_WKCompanionAppBundleIdentifier: com.mysk.fishwatch.5686A64T4X
