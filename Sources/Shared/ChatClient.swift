@@ -27,11 +27,12 @@ struct HistoryMessage: Decodable {
     let atMS: Double
     let proactive: Bool
     var voice: VoiceAttachment? = nil
+    var image: ImageAttachment? = nil
 
-    enum CodingKeys: String, CodingKey { case id, cursor, role, text, proactive, voice, atMS = "at_ms" }
+    enum CodingKeys: String, CodingKey { case id, cursor, role, text, proactive, voice, image, atMS = "at_ms" }
 
     var local: ChatMessage {
-        ChatMessage(role: role, text: text, at: Date(timeIntervalSince1970: atMS / 1000), id: id, voice: voice)
+        ChatMessage(role: role, text: text, at: Date(timeIntervalSince1970: atMS / 1000), id: id, voice: voice, image: proactive ? image : nil)
     }
 }
 
@@ -146,6 +147,14 @@ struct ChatClient {
         serviceRequest("voice", query: [
             URLQueryItem(name: "model", value: settings.model),
             URLQueryItem(name: "id", value: id.uuidString.lowercased()),
+        ])
+    }
+
+    func makeImageRequest(id: UUID, variant: ImageAttachment.Variant) -> URLRequest? {
+        serviceRequest("image", query: [
+            URLQueryItem(name: "model", value: settings.model),
+            URLQueryItem(name: "id", value: id.uuidString.lowercased()),
+            URLQueryItem(name: "variant", value: variant.rawValue),
         ])
     }
 

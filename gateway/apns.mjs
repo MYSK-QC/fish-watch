@@ -95,7 +95,7 @@ export async function createPush(config, { dir, baseDir, now, transport, env = p
   async function alert(thread, row) {
     if (now() - row.at_ms > lifetime * 1000) return;
     const payload = {
-      aps: { alert: { title: '鱼信', body: '收到一条新消息' }, sound: 'default', 'thread-id': thread.id },
+      aps: { alert: { title: '鱼信', body: row.image ? '收到一张图片' : '收到一条新消息' }, sound: 'default', 'thread-id': thread.id },
       fishwatch: { thread_id: thread.id, model: thread.model },
     };
     const targets = [...registered.entries()].filter(([, r]) =>

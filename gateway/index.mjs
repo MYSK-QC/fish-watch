@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createProactiveInbox } from './proactive.mjs';
 import { createHistory, uuid } from './history.mjs';
 import { createVoiceStore } from './voice.mjs';
+import { createImageStore } from './image.mjs';
 import { createPush, tokenPattern } from './apns.mjs';
 
 const minute = 60_000;
@@ -122,7 +123,7 @@ async function requestUpstream(fetchImpl, route, payload, userText) {
   }
 }
 
-export async function createGateway(config, { fetchImpl = fetch, now = Date.now, baseDir = process.cwd(), pushTransport } = {}) {
+export async function createGateway(config, { fetchImpl = fetch, now = Date.now, baseDir = process.cwd(), pushTransport, imageTransform } = {}) {
   const dataDir = resolve(baseDir, config.dataDir ?? './data');
   const messageFile = join(dataDir, 'messages.jsonl');
   const devicesFile = join(dataDir, 'devices.json');
@@ -147,9 +148,10 @@ export async function createGateway(config, { fetchImpl = fetch, now = Date.now,
   await mkdir(dataDir, { recursive: true });
   const history = await createHistory(config.history, { routes, devices: tokens, dir: dataDir });
   const voiceStore = createVoiceStore(dataDir);
+  const imageStore = createImageStore(dataDir, { transform: imageTransform });
   const push = history && await createPush(config.apns, { dir: dataDir, baseDir, now, transport: pushTransport });
-  const inbox = await createProactiveInbox(config.proactive, { routes, devices: tokens, dir: dataDir, now, voiceStore,
-    acceptsVoice(model, readers) {
+  const inbox = await createProactiveInbox(config.proactive, { routes, devices: tokens, dir: dataDir, now, voiceStore, imageStore,
+    acceptsAttachment(model, readers) {
       const thread = history?.byModel.get(model);
       return Boolean(thread && [...readers].some(id => thread.readers.has(id)));
     },
@@ -304,6 +306,23 @@ export async function createGateway(config, { fetchImpl = fetch, now = Date.now,
             'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
           });
           return response.end(clip.bytes);
+        }
+        case 'GET /v1/image': {
+          if (!history) throw new HttpError(404, 'Unknown image');
+          const token = authenticate(request, false);
+          const thread = history.byModel.get(url.searchParams.get('model'));
+          const id = url.searchParams.get('id');
+          const variant = url.searchParams.get('variant');
+          if (!thread?.readers.has(token.id) || !uuid.test(id ?? '') ||
+              !['thumb', 'detail'].includes(variant)) throw new HttpError(404, 'Unknown image');
+          countRead('image:' + token.id);
+          const bytes = await imageStore.load(history.imageFor(thread, id.toLowerCase(), token.id), variant);
+          if (!bytes) throw new HttpError(404, 'Unknown image');
+          response.writeHead(200, {
+            'Content-Type': 'image/jpeg', 'Content-Length': bytes.length,
+            'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
+          });
+          return response.end(bytes);
         }
         case 'GET /v1/history': {
           if (!history) throw new HttpError(404, 'Unknown endpoint');

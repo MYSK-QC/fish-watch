@@ -22,7 +22,15 @@ struct Conversation: Identifiable, Codable, Equatable {
         guard sharedThreadID == nil || sharedThreadID == page.threadID else { return }
         sharedThreadID = page.threadID
         for row in page.messages where row.cursor > (historyCursor ?? 0) {
-            if !messages.contains(where: { $0.id == row.id }) { messages.append(row.local) }
+            let incoming = row.local
+            if let index = messages.firstIndex(where: { $0.id == row.id }) {
+                // An older client may have stored just the fallback message from its inbox.
+                if messages[index].role == .assistant, let image = incoming.image {
+                    messages[index].image = image
+                }
+            } else {
+                messages.append(incoming)
+            }
             if pendingMessage?.id == row.id { pendingMessage = nil }
             historyCursor = row.cursor
         }

@@ -1,0 +1,14 @@
+{
+  "id": "fishwatch-image-outbound",
+  "name": "鱼信发图",
+  "version": "0.1.0",
+  "api": 1,
+  "description": "仅主人私聊可将指定的待发送图片投递到鱼信，不发 QQ",
+  "defaults": { "enabled": false, "outbox": "" },
+  "settings": [
+    { "key": "enabled", "label": "开放鱼信发图", "type": "switch",
+      "hint": "仅启用在阿壳配置；需要网关单独为该角色开启 image。" },
+    { "key": "outbox", "label": "预先批准的图片目录（绝对路径）", "type": "text",
+      "hint": "使用专用私有目录，只放明确允许发给主人的 JPG/PNG。不要用整个用户目录或者 QQ 缓存。" }
+  ]
+}

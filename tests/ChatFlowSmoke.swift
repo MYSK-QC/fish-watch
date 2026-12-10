@@ -109,6 +109,26 @@ enum ChatFlowSmoke {
         let voiceReq = client.makeVoiceRequest(id: voice.id)
         precondition(voiceReq?.url?.path == "/v1/voice")
         precondition(voiceReq?.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic")
+        let pictureID = UUID()
+        let pictureJSON = """
+        {"id":"\(pictureID.uuidString)","cursor":5,"role":"assistant","text":"[图片]","at_ms":1700000002000,"proactive":true,"image":{"thumb":{"bytes":1234,"width":320,"height":240},"detail":{"bytes":24680,"width":1440,"height":1080}}}
+        """
+        let picture = try JSONDecoder().decode(HistoryMessage.self, from: Data(pictureJSON.utf8))
+        precondition(picture.local.image?.thumb.width == 320)
+        watch.mergeInbox([ProactiveInboxMessage(id: pictureID, cursor: 22, text: "[图片]", atMS: picture.atMS)])
+        precondition(watch.messages.last?.image == nil)
+        watch.mergeHistory(HistoryPage(threadID: threadID, messages: [picture], hasMore: false))
+        precondition(watch.messages.filter { $0.id == pictureID }.count == 1)
+        let watchReopened = try JSONDecoder().decode(Conversation.self, from: JSONEncoder().encode(watch))
+        precondition(watchReopened.messages.last?.image?.detail.width == 1440)
+        let badPicture = pictureJSON.replacingOccurrences(of: "\"width\":320", with: "\"width\":99999")
+        let invalid = try JSONDecoder().decode(HistoryMessage.self, from: Data(badPicture.utf8))
+        precondition(invalid.local.image == nil)
+        let detail = client.makeImageRequest(id: pictureID, variant: .detail)
+        precondition(detail?.url?.path == "/v1/image")
+        precondition(detail?.url?.query?.contains("variant=detail") == true)
+        precondition(detail?.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic")
+        precondition(ChatClient(settings: EndpointSettings(baseURL: "http://example.invalid", token: "x", model: "ake")).makeImageRequest(id: pictureID, variant: .thumb) == nil)
         print("FishWatch chat smoke checks passed")
     }
 }

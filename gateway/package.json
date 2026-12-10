@@ -2,5 +2,6 @@
   "name": "fishwatch-gateway",
   "private": true,
   "engines": { "node": ">=20" },
+  "dependencies": { "sharp": "0.35.6" },
   "scripts": { "test": "node --test" }
 }

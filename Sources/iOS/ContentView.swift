@@ -275,7 +275,10 @@ struct ChatView: View {
         HStack {
             if message.role == .user { Spacer(minLength: 40) }
             Group {
-                if message.voice?.valid == true {
+                if let image = message.image, image.valid {
+                    FishImageBubble(message: message, image: image, settings: convo.endpoint.requestSettings)
+                        .id(convo.endpoint.requestSettings)
+                } else if message.voice?.valid == true {
                     VoiceMessageButton(playback: voicePlayback, message: message, settings: convo.endpoint.requestSettings)
                 } else {
                     Text(message.text)

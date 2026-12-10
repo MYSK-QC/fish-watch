@@ -8,6 +8,25 @@ struct VoiceAttachment: Codable, Equatable {
     var valid: Bool { ["wav", "mp3"].contains(format) && bytes > 0 && bytes <= 1_048_576 }
 }
 
+struct ImageAttachment: Codable, Equatable {
+    enum Variant: String { case thumb, detail }
+    struct Asset: Codable, Equatable {
+        let bytes: Int
+        let width: Int
+        let height: Int
+
+        func valid(for variant: Variant) -> Bool {
+            let cap = variant == .thumb ? 320 : 1440
+            return bytes > 0 && bytes <= (variant == .thumb ? 131_072 : 1_572_864)
+                && (1...cap).contains(width) && (1...cap).contains(height)
+        }
+    }
+
+    let thumb: Asset
+    let detail: Asset
+    var valid: Bool { thumb.valid(for: .thumb) && detail.valid(for: .detail) }
+}
+
 struct ChatMessage: Identifiable, Codable, Equatable {
     enum Role: String, Codable { case user, assistant }
     let id: UUID
@@ -15,13 +34,15 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var text: String
     var at: Date
     var voice: VoiceAttachment?
+    var image: ImageAttachment?
 
-    init(role: Role, text: String, at: Date = Date(), id: UUID = UUID(), voice: VoiceAttachment? = nil) {
+    init(role: Role, text: String, at: Date = Date(), id: UUID = UUID(), voice: VoiceAttachment? = nil, image: ImageAttachment? = nil) {
         self.id = id
         self.role = role
         self.text = text
         self.at = at
         self.voice = voice?.valid == true ? voice : nil
+        self.image = image?.valid == true && role == .assistant ? image : nil
     }
 }
 

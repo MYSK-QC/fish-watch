@@ -207,7 +207,10 @@ private struct WatchChatView: View {
         return HStack(spacing: 0) {
             if own { Spacer(minLength: 20) }
             Group {
-                if message.voice?.valid == true {
+                if let image = message.image, image.valid {
+                    FishImageBubble(message: message, image: image, settings: conversation.endpoint.requestSettings)
+                        .id(conversation.endpoint.requestSettings)
+                } else if message.voice?.valid == true {
                     VoiceMessageButton(playback: voicePlayback, message: message, settings: conversation.endpoint.requestSettings)
                 } else {
                     Text(message.text)

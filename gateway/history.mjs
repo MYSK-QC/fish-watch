@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { voiceMetadata } from './voice.mjs';
+import { imageMetadata, imageWire } from './image.mjs';
 
 export const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 
@@ -38,9 +39,10 @@ export async function createHistory(config, { routes, devices, dir }) {
     if (error.code !== 'ENOENT') throw error;
   }
   const visible = (row, thread, device) => row.thread_id === thread.id && row.recipient_ids.includes(device);
-  const wire = ({ id, cursor, role, text, at_ms, proactive, voice }) => ({
+  const wire = ({ id, cursor, role, text, at_ms, proactive, voice, image }) => ({
     id, cursor, role, text, at_ms, proactive: !!proactive,
     ...(voiceMetadata(voice) ? { voice: { format: voice.format, bytes: voice.bytes, duration_ms: voice.duration_ms } } : {}),
+    ...(imageMetadata(image) ? { image: imageWire(image) } : {}),
   });
   const completed = new Map();
   const proactiveIds = new Set();
@@ -83,7 +85,8 @@ export async function createHistory(config, { routes, devices, dir }) {
       if (!audience.length) return [];
       return [{ id: event.msg_id, thread_id: thread.id, model: thread.model, role: 'assistant',
         text: event.text, at_ms: event.at_ms, recipient_ids: audience, proactive: true,
-        ...(voiceMetadata(event.voice) ? { voice: event.voice } : {}) }];
+        ...(voiceMetadata(event.voice) ? { voice: event.voice } : {}),
+        ...(imageMetadata(event.image) ? { image: event.image } : {}) }];
     }));
   }
 
@@ -102,5 +105,6 @@ export async function createHistory(config, { routes, devices, dir }) {
 
   return { byModel, byId, appendProactive, appendReply, page, visible, wire, keyFor,
     voiceFor: (thread, id, device) => rows.find(r => r.id === id && r.proactive && visible(r, thread, device))?.voice,
+    imageFor: (thread, id, device) => rows.find(r => r.id === id && r.proactive && visible(r, thread, device))?.image,
     completed: (thread, id) => completed.get(keyFor(thread, id)) };
 }
