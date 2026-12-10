@@ -10,7 +10,8 @@ struct FishWatchApp: App {
 }
 
 struct ConversationListView: View {
-    @State private var conversations: [Conversation] = ConvoStore.seedIfNeeded()
+    @State private var conversations: [Conversation] = ConvoStore.seedIfNeeded() 
+    @Environment(\.scenePhase) private var scenePhase
     @State private var sendingIDs: Set<UUID> = []
 
     var body: some View {
@@ -53,6 +54,9 @@ struct ConversationListView: View {
                 }
             }
             .onAppear { PhoneLink.shared.start() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { PhoneLink.shared.flushConversations() }
+            }
         }
     }
 

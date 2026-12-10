@@ -18,7 +18,7 @@ private struct WatchConversationList: View {
         NavigationStack(path: $path) {
             List {
                 if link.conversations.isEmpty {
-                    Text("先在 iPhone 上新建对话")
+                    Text(link.conversations.isEmpty ? "等待手机同步：先打开一次 iPhone 端" : "")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
