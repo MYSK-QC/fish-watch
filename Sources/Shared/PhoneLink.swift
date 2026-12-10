@@ -2,10 +2,12 @@ import Combine
 import Foundation
 import WatchConnectivity
 
-/// Transfers the selected conversation's settings, not its chat history.
+/// Syncs the configured conversations, not their messages or the currently open chat.
 final class PhoneLink: NSObject, WCSessionDelegate, ObservableObject {
     static let shared = PhoneLink()
-    @Published private(set) var incoming: WatchSelection?
+    #if os(watchOS)
+    @Published private(set) var catalog = WatchCatalog.load()
+    #endif
     private var started = false
 
     @MainActor
@@ -19,20 +21,14 @@ final class PhoneLink: NSObject, WCSessionDelegate, ObservableObject {
 
     #if os(iOS)
     @MainActor
-    func publish(_ selection: WatchSelection) {
-        selection.save()
-        flushSelection()
-    }
-
-    @MainActor
-    private func flushSelection() {
-        guard WCSession.isSupported(), WCSession.default.activationState == .activated,
-              let data = try? JSONEncoder().encode(WatchSelection.load()) else { return }
+    func publishCatalog() {
+        guard WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
         do {
-            try WCSession.default.updateApplicationContext(["selection": data])
+            let context = try WatchCatalog(ConvoStore.load()).context()
+            try WCSession.default.updateApplicationContext(context)
         } catch {
-            // The latest selection remains saved; activation or selecting the chat again retries it.
-            NSLog("FishWatch could not sync the watch selection.")
+            // The catalog can be regenerated from disk on activation or foregrounding.
+            NSLog("FishWatch could not sync the watch catalog.")
         }
     }
 
@@ -43,7 +39,7 @@ final class PhoneLink: NSObject, WCSessionDelegate, ObservableObject {
     func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
         guard activationState == .activated else { return }
         #if os(iOS)
-        DispatchQueue.main.async { self.flushSelection() }
+        DispatchQueue.main.async { self.publishCatalog() }
         #elseif os(watchOS)
         apply(session.receivedApplicationContext)
         #endif
@@ -57,11 +53,8 @@ final class PhoneLink: NSObject, WCSessionDelegate, ObservableObject {
 
     #if os(watchOS)
     private func apply(_ context: [String: Any]) {
-        guard let data = context["selection"] as? Data,
-              let value = try? JSONDecoder().decode(WatchSelection.self, from: data) else { return }
         DispatchQueue.main.async {
-            value.save()
-            self.incoming = value
+            if let catalog = WatchCatalog.receive(context) { self.catalog = catalog }
         }
     }
     #endif

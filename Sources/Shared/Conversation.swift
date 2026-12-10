@@ -94,6 +94,64 @@ struct WatchSelection: Codable, Equatable {
     }
 }
 
+/// Latest phone configuration. Contains routes only, never transcripts or pending messages.
+struct WatchCatalog: Codable, Equatable {
+    let entries: [WatchSelection]
+    static let empty = WatchCatalog([])
+    static let contextKey = "conversations.v1"
+    static let storageKey = "watch.catalog.v1"
+
+    init(_ conversations: [Conversation]) {
+        self.init(entries: conversations.map { WatchSelection($0) })
+    }
+
+    private init(entries: [WatchSelection]) {
+        var seen = Set<UUID>()
+        self.entries = entries.filter { entry in
+            guard let id = entry.conversationID, entry.historyKey != nil else { return false }
+            return seen.insert(id).inserted
+        }
+    }
+
+    func selection(for id: UUID) -> WatchSelection? {
+        entries.first { $0.conversationID == id }
+    }
+
+    func context() throws -> [String: Any] {
+        let encoder = JSONEncoder()
+        return [
+            Self.contextKey: try encoder.encode(self),
+            // An older Watch still expects the single-selection key.
+            "selection": try encoder.encode(entries.first ?? .none),
+        ]
+    }
+
+    static func load(from defaults: UserDefaults = .standard) -> WatchCatalog {
+        if let data = defaults.data(forKey: storageKey),
+           let catalog = try? JSONDecoder().decode(Self.self, from: data) {
+            return WatchCatalog(entries: catalog.entries)
+        }
+        return WatchCatalog(entries: [WatchSelection.load(from: defaults)])
+    }
+
+    /// Persists the last full catalog so a paired iPhone isn't needed when switching.
+    static func receive(_ context: [String: Any], in defaults: UserDefaults = .standard) -> WatchCatalog? {
+        if let data = context[contextKey] as? Data {
+            guard let catalog = try? JSONDecoder().decode(Self.self, from: data) else { return nil }
+            defaults.set(data, forKey: storageKey)
+            defaults.removeObject(forKey: WatchSelection.storageKey)
+            return WatchCatalog(entries: catalog.entries)
+        }
+
+        // Allow an older iPhone to bootstrap an empty Watch until the first full sync.
+        guard defaults.data(forKey: storageKey) == nil,
+              let data = context["selection"] as? Data,
+              let selection = try? JSONDecoder().decode(WatchSelection.self, from: data) else { return nil }
+        selection.save(to: defaults)
+        return WatchCatalog(entries: [selection])
+    }
+}
+
 enum ConvoStore {
     static let key = "conversations.v1"
 

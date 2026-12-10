@@ -46,6 +46,33 @@ enum ChatFlowSmoke {
         WatchSelection.none.save(to: defaults)
         precondition(WatchSelection.load(from: defaults).historyKey == nil)
 
+        // Upgrade from the old phone-selected chat, then use a full cached catalog.
+        let legacy = try JSONEncoder().encode(before)
+        precondition(WatchCatalog.receive(["selection": legacy], in: defaults)?.entries == [before])
+        let unconfigured = Conversation(name: "No endpoint")
+        let lead = Conversation(name: "Lead", endpoint: ConvoEndpoint(baseURL: "https://other.invalid/v1", model: "lead"))
+        let catalog = WatchCatalog([su, ake, lead, unconfigured, su])
+        let context = try catalog.context()
+        let catalogData = context[WatchCatalog.contextKey] as! Data
+        precondition(!String(decoding: catalogData, as: UTF8.self).contains("synthetic message"))
+        precondition(!String(decoding: catalogData, as: UTF8.self).contains("pendingMessage"))
+        precondition(WatchCatalog.receive(context, in: defaults) == catalog)
+        let watchAfterReopen = WatchCatalog.load(from: defaults)
+        precondition(watchAfterReopen.entries.compactMap(\.conversationID) == [su.id, ake.id, lead.id])
+        let onWatch = watchAfterReopen.selection(for: ake.id)!
+        let fromWatch = try ChatClient(settings: onWatch.endpoint).makeRequest(history: [], pending: pending)
+        let watchBody = try JSONSerialization.jsonObject(with: fromWatch.httpBody!) as! [String: Any]
+        precondition(watchBody["model"] as? String == "ake")
+        precondition(WatchCatalog.receive(["selection": legacy], in: defaults) == nil)
+        precondition(WatchCatalog.receive([WatchCatalog.contextKey: Data([0xff])], in: defaults) == nil)
+        precondition(WatchCatalog.load(from: defaults) == catalog)
+        let deletingCurrent = WatchCatalog([su, lead])
+        let afterDeletion = try deletingCurrent.context()
+        precondition(WatchCatalog.receive(afterDeletion, in: defaults)?.selection(for: ake.id) == nil)
+        let deletingAll = try WatchCatalog.empty.context()
+        precondition(WatchCatalog.receive(deletingAll, in: defaults) == .empty)
+        precondition(WatchCatalog.load(from: defaults) == .empty)
+
         let firstKey = before.historyKey!
         let secondKey = WatchSelection(ake).historyKey!
         var watchThreads = [firstKey: su, secondKey: ake]

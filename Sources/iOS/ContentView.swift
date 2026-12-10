@@ -12,6 +12,8 @@ struct FishWatchApp: App {
 struct ConversationListView: View {
     @State private var conversations: [Conversation] = ConvoStore.seedIfNeeded()
     @State private var sendingIDs: Set<UUID> = []
+    @Environment(\.scenePhase) private var scenePhase
+    private var watchCatalog: WatchCatalog { WatchCatalog(conversations) }
 
     var body: some View {
         NavigationStack {
@@ -30,10 +32,6 @@ struct ConversationListView: View {
                 .onDelete { indexSet in
                     conversations.remove(atOffsets: indexSet)
                     save()
-                    if let selectedID = WatchSelection.load().conversationID,
-                       !conversations.contains(where: { $0.id == selectedID }) {
-                        PhoneLink.shared.publish(.none)
-                    }
                 }
             }
             .navigationTitle("鱼信")
@@ -52,7 +50,14 @@ struct ConversationListView: View {
                     }
                 }
             }
-            .onAppear { PhoneLink.shared.start() }
+            .onAppear {
+                PhoneLink.shared.start()
+                PhoneLink.shared.publishCatalog()
+            }
+            .onChange(of: watchCatalog) { _, _ in PhoneLink.shared.publishCatalog() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { PhoneLink.shared.publishCatalog() }
+            }
         }
     }
 
@@ -141,8 +146,6 @@ struct ChatView: View {
         .sheet(isPresented: $showSettings) {
             NavigationStack { ConversationSettingsView(convo: $convo) }
         }
-        .onAppear { publishToWatch() }
-        .onChange(of: WatchSelection(convo)) { _, _ in publishToWatch() }
         .confirmationDialog("放弃本机待确认消息？", isPresented: $confirmDiscard, titleVisibility: .visible) {
             Button("放弃", role: .destructive) {
                 guard !busy else { return }
@@ -164,11 +167,6 @@ struct ChatView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             if message.role == .assistant { Spacer(minLength: 40) }
         }
-    }
-
-    @MainActor
-    private func publishToWatch() {
-        PhoneLink.shared.publish(WatchSelection(convo))
     }
 
     @MainActor

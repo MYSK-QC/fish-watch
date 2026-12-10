@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main, review/fishwatch-chat-reliability]
+    branches: [main, review/fishwatch-chat-reliability, review/watch-chat-inbox]
   workflow_dispatch:
 
 jobs:
