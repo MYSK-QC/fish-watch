@@ -200,7 +200,7 @@ test('native decoder creates two bounded JPEGs, strips EXIF, and rejects truncat
       assert.equal(meta.exif, undefined);
       assert.equal(meta.icc, undefined);
     }
-    const stored = join(dir, source.source, 'thumb.jpg');
+    const stored = join(dir, 'images', source.source, 'thumb.jpg');
     const corrupt = await readFile(stored);
     corrupt[corrupt.length - 1] ^= 1;
     await writeFile(stored, corrupt);
