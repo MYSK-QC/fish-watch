@@ -51,14 +51,21 @@ jobs:
   upload:
     needs: gateway-windows
     if: github.ref == 'refs/heads/review/fishwatch-images'
-    runs-on: macos-26
+    runs-on: macos-26-intel
     env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
       KEY_ID: ${{ secrets.ASC_KEY_ID }}
       ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
       TEAM_ID: ${{ secrets.TEAM_ID }}
       ENABLE_PUSH: "true"
     steps:
       - uses: actions/checkout@v4
+
+      - name: Verify Xcode and device SDKs
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk watchos --show-sdk-version
 
       - name: Install xcodegen
         run: brew install xcodegen
