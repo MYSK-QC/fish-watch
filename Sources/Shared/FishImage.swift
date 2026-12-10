@@ -31,25 +31,14 @@ private enum FishImageLoader {
             bytes.append(byte)
         }
         try Task.checkCancellation()
-        guard bytes.count == asset.bytes,
-              let source = CGImageSourceCreateWithData(bytes as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let type = CGImageSourceGetType(source), type as String == UTType.jpeg.identifier,
-              CGImageSourceGetCount(source) == 1,
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              (props[kCGImagePropertyPixelWidth] as? Int) == asset.width,
-              (props[kCGImagePropertyPixelHeight] as? Int) == asset.height else { throw error }
         #if os(watchOS)
         let maxPixels = variant == .thumb ? 320 : 960
         #else
         let maxPixels = variant == .thumb ? 320 : 1440
         #endif
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixels,
-        ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { throw error }
+        guard let image = FishImageCodec.decode(bytes, asset: asset, maxPixels: maxPixels) else { throw error }
         return image
+
     }
 }
 
