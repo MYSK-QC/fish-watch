@@ -104,28 +104,30 @@ final class VoicePlayback: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     private func endAudioSession() {
-        let audio = AVAudioSession.sharedInstance()
-        #if os(watchOS)
-        audio.deactivate(options: []) { _, _ in }
-        #else
-        try? audio.setActive(false, options: .notifyOthersOnDeactivation)
-        #endif
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        guard self.player === player else { return }
-        let id = activeID
-        stop()
-        if !flag { errorID = id; errorText = "语音提前结束，点一下重试" }
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let identity = ObjectIdentifier(player)
+        Task { @MainActor [weak self] in
+            self?.finish(identity, error: flag ? nil : "语音提前结束，点一下重试")
+        }
     }
 
-    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
-        guard self.player === player else { return }
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        let identity = ObjectIdentifier(player)
+        Task { @MainActor [weak self] in
+            self?.finish(identity, error: "无法解码这条语音")
+        }
+    }
+
+    private func finish(_ identity: ObjectIdentifier, error: String?) {
+        guard let player, ObjectIdentifier(player) == identity else { return }
         let id = activeID
         stop()
-        errorID = id
-        errorText = "无法解码这条语音"
+        if let error { errorID = id; errorText = error }
     }
+
 }
 
 @MainActor
