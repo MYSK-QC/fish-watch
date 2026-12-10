@@ -19,6 +19,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.mysk.fishwatch
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait"
         TARGETED_DEVICE_FAMILY: "1,2"
     dependencies:
       - target: FishWatchWatch
