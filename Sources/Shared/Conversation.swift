@@ -14,6 +14,45 @@ struct Conversation: Identifiable, Codable, Equatable {
     var pendingMessage: ChatMessage?
     // Optional so existing local conversations decode without migration.
     var inboxCursor: Int?
+    var sharedThreadID: UUID?
+    var historyCursor: Int?
+    var localCredentialTag: String?
+
+    mutating func mergeHistory(_ page: HistoryPage) {
+        guard sharedThreadID == nil || sharedThreadID == page.threadID else { return }
+        sharedThreadID = page.threadID
+        for row in page.messages where row.cursor > (historyCursor ?? 0) {
+            if !messages.contains(where: { $0.id == row.id }) { messages.append(row.local) }
+            if pendingMessage?.id == row.id { pendingMessage = nil }
+            historyCursor = row.cursor
+        }
+        orderMessages()
+    }
+
+    private mutating func orderMessages() {
+        // Keep the original order for equal timestamps (a sent text always precedes its reply).
+        messages = messages.enumerated().sorted {
+            $0.element.at == $1.element.at ? $0.offset < $1.offset : $0.element.at < $1.element.at
+        }.map { $0.element }
+    }
+
+    @discardableResult
+    mutating func complete(_ userMessageID: UUID, result: ChatReply) -> Bool {
+        guard let shared = result.shared else { return complete(userMessageID, reply: result.text) }
+        guard sharedThreadID == nil || sharedThreadID == shared.threadID else { return false }
+        sharedThreadID = shared.threadID
+        if let pendingMessage, pendingMessage.id == userMessageID {
+            if !messages.contains(where: { $0.id == userMessageID }) {
+                messages.append(ChatMessage(role: .user, text: pendingMessage.text, at: shared.reply.local.at,
+                                            id: userMessageID))
+            }
+            self.pendingMessage = nil
+        }
+        if !messages.contains(where: { $0.id == shared.reply.id }) { messages.append(shared.reply.local) }
+        // Never advance the pull cursor on POST: other device messages could precede this reply.
+        orderMessages()
+        return true
+    }
 
     mutating func mergeInbox(_ rows: [ProactiveInboxMessage]) {
         for row in rows where row.cursor > (inboxCursor ?? 0) {

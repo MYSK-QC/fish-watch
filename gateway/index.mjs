@@ -4,6 +4,8 @@ import { createServer } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createProactiveInbox } from './proactive.mjs';
+import { createHistory, uuid } from './history.mjs';
+import { createPush, tokenPattern } from './apns.mjs';
 
 const minute = 60_000;
 const day = 24 * 60 * minute;
@@ -46,7 +48,7 @@ async function readBody(request) {
 }
 
 function json(response, status, body) {
-  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   response.end(JSON.stringify(body));
 }
 
@@ -56,6 +58,7 @@ function completion(message) {
     object: 'chat.completion',
     created: Math.floor(Date.parse(message.at) / 1000),
     model: message.conversation,
+    ...(message.fishwatch_history ? { fishwatch_history: message.fishwatch_history } : {}),
     choices: [{ index: 0, message: { role: 'assistant', content: message.text }, finish_reason: 'stop' }],
   };
 }
@@ -88,7 +91,7 @@ async function requestUpstream(fetchImpl, route, payload, userText) {
   const openai = route.protocol === 'openai';
   if (openai) {
     upstream.pathname = '/v1/chat/completions';
-    const { client_msg_id, stream_options, ...body } = payload;
+    const { client_msg_id, stream_options, fishwatch_sync, fishwatch_thread, ...body } = payload;
     Object.assign(options, {
       method: 'POST',
       headers: {
@@ -118,7 +121,7 @@ async function requestUpstream(fetchImpl, route, payload, userText) {
   }
 }
 
-export async function createGateway(config, { fetchImpl = fetch, now = Date.now, baseDir = process.cwd() } = {}) {
+export async function createGateway(config, { fetchImpl = fetch, now = Date.now, baseDir = process.cwd(), pushTransport } = {}) {
   const dataDir = resolve(baseDir, config.dataDir ?? './data');
   const messageFile = join(dataDir, 'messages.jsonl');
   const devicesFile = join(dataDir, 'devices.json');
@@ -141,7 +144,15 @@ export async function createGateway(config, { fetchImpl = fetch, now = Date.now,
   }
 
   await mkdir(dataDir, { recursive: true });
-  const inbox = await createProactiveInbox(config.proactive, { routes, devices: tokens, dir: dataDir, now });
+  const history = await createHistory(config.history, { routes, devices: tokens, dir: dataDir });
+  const push = history && await createPush(config.apns, { dir: dataDir, baseDir, now, transport: pushTransport });
+  const inbox = await createProactiveInbox(config.proactive, { routes, devices: tokens, dir: dataDir, now,
+    async onStored(event) {
+      const rows = await history?.appendProactive([event]);
+      if (rows?.length && push) void push.alert(history.byId.get(rows[0].thread_id), rows[0]);
+    },
+  });
+  if (history && inbox) await history.appendProactive(inbox.existing());
   const messages = (await readOptional(messageFile, '')).split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
   const devices = new Map(JSON.parse(await readOptional(devicesFile, '[]')).map(device => [device.device_id, device]));
   const completed = new Map();
@@ -192,6 +203,44 @@ export async function createGateway(config, { fetchImpl = fetch, now = Date.now,
     });
   }
 
+  const sharedPending = new Map();
+  const toCompletion = (thread, reply) => ({
+    msg_id: reply.id, at: new Date(reply.at_ms).toISOString(),
+    conversation: reply.model, text: reply.text,
+    fishwatch_history: { thread_id: thread.id, reply: history.wire(reply) },
+  });
+  async function generateShared(thread, route, body, token) {
+    if (!uuid.test(body.client_msg_id)) throw new HttpError(400, 'client_msg_id must be a UUID');
+    const existing = history.completed(thread, body.client_msg_id);
+    if (existing) {
+      if (!history.visible(existing, thread, token.id)) throw new HttpError(409, 'Message ID already used');
+      return toCompletion(thread, existing);
+    }
+    const key = history.keyFor(thread, body.client_msg_id);
+    let operation = sharedPending.get(key);
+    if (!operation) {
+      const text = latestUserText(body.messages);
+      if (!text.trim() || text.length > 16000) throw new HttpError(400, 'Invalid message text');
+      operation = (async () => {
+        const answer = await requestUpstream(fetchImpl, route, body, text);
+        if (!answer.trim() || answer.length > 32000) throw new HttpError(502, 'Invalid upstream answer');
+        const [, reply] = await history.appendReply(thread, body.client_msg_id, text, answer, now());
+        return toCompletion(thread, reply);
+      })().finally(() => sharedPending.delete(key));
+      sharedPending.set(key, operation);
+    }
+    return await operation;
+  }
+
+  const readWindows = new Map();
+  function countRead(id) {
+    const time = now();
+    const list = (readWindows.get(id) ?? []).filter(at => time - at < minute);
+    if (list.length >= 120) throw new HttpError(429, 'History rate limit exceeded');
+    list.push(time);
+    readWindows.set(id, list);
+  }
+
   const server = createServer(async (request, response) => {
     try {
       const url = new URL(request.url, 'http://127.0.0.1');
@@ -212,6 +261,17 @@ export async function createGateway(config, { fetchImpl = fetch, now = Date.now,
           }
           const route = routes.get(body.model);
           if (!route) throw new HttpError(404, 'Unknown model');
+          const thread = history?.byModel.get(route.id);
+          if (thread && !thread.readers.has(token.id)) throw new HttpError(404, 'Unknown conversation');
+          if (body.fishwatch_sync === true && body.fishwatch_thread != null &&
+              (typeof body.fishwatch_thread !== 'string' || body.fishwatch_thread.toLowerCase() !== thread?.id)) {
+            throw new HttpError(409, 'Conversation changed');
+          }
+          if (thread && body.fishwatch_sync === true) {
+            const legacy = completed.get(keyFor(token.id, body.client_msg_id));
+            if (legacy?.conversation === route.id) return sendCompletion(response, legacy, body.stream === true);
+            return sendCompletion(response, await generateShared(thread, route, body, token), body.stream === true);
+          }
           const key = keyFor(token.id, body.client_msg_id);
           let message = completed.get(key);
           if (!message) {
@@ -224,6 +284,35 @@ export async function createGateway(config, { fetchImpl = fetch, now = Date.now,
           }
           return sendCompletion(response, message, body.stream === true);
         }
+        case 'GET /v1/history': {
+          if (!history) throw new HttpError(404, 'Unknown endpoint');
+          const token = authenticate(request, false);
+          const thread = history.byModel.get(url.searchParams.get('model'));
+          if (!thread?.readers.has(token.id)) throw new HttpError(404, 'Unknown conversation');
+          countRead(token.id);
+          const raw = url.searchParams.get('after') ?? '0';
+          if (!/^\d{1,16}$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
+            throw new HttpError(400, 'Invalid history cursor');
+          }
+          const requested = url.searchParams.get('thread');
+          if (requested && requested.toLowerCase() !== thread.id) throw new HttpError(409, 'Conversation changed');
+          return json(response, 200, history.page(thread, token.id, Number(raw)));
+        }
+        case 'POST /v1/push-registration': {
+          if (!push) throw new HttpError(404, 'Push is not configured');
+          const token = authenticate(request, false);
+          countRead(token.id);
+          if (![...history.byModel.values()].some(thread => thread.readers.has(token.id))) {
+            throw new HttpError(404, 'Unknown conversation');
+          }
+          const body = await readBody(request);
+          if (!push.platforms.has(body.platform) || typeof body.installation !== 'string' || !uuid.test(body.installation) ||
+              !(body.token === null || (typeof body.token === 'string' && tokenPattern.test(body.token)))) {
+            throw new HttpError(400, 'Invalid push registration');
+          }
+          await push.register(token.id, body);
+          return json(response, 200, { ok: true });
+        }
         case 'GET /v1/inbox': {
           if (!inbox) throw new HttpError(404, 'Unknown endpoint');
           return inbox.page(request, response, url, authenticate(request, false));
@@ -232,7 +321,9 @@ export async function createGateway(config, { fetchImpl = fetch, now = Date.now,
           authenticate(request);
           const model = url.searchParams.get('model');
           if (model !== null && !routes.has(model)) throw new HttpError(404, 'Unknown model');
-          const selected = messages.filter(message => model === null || message.conversation === model);
+          // Opt-in private conversations are never exposed through the historical broad log.
+          const selected = messages.filter(message => !history?.byModel.has(message.conversation) &&
+            (model === null || message.conversation === model));
           const ordered = selected.sort((first, second) => first.at.localeCompare(second.at));
           const since = url.searchParams.get('since');
           const start = since === null ? 0 : ordered.findIndex(message => message.msg_id === since) + 1;

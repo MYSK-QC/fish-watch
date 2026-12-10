@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct FishWatchApp: App {
+    @UIApplicationDelegateAdaptor(FishPushDelegate.self) private var pushDelegate
     var body: some Scene {
         WindowGroup {
             ConversationListView()
@@ -9,19 +10,34 @@ struct FishWatchApp: App {
     }
 }
 
+@MainActor
 struct ConversationListView: View {
+    @ObservedObject private var push = PushLink.shared
+    @State private var path: [UUID] = []
+    @State private var showPush = false
     @State private var conversations: [Conversation] = ConvoStore.seedIfNeeded() 
     @Environment(\.scenePhase) private var scenePhase
     @State private var sendingIDs: Set<UUID> = []
+    @State private var syncErrors: [UUID: String] = [:]
+
+    private struct SyncTask: Equatable {
+        let active: Bool
+        let selections: [WatchSelection]
+    }
+
+    private func isSyncTarget(_ convo: Conversation) -> Bool {
+        guard let key = ChatClient(settings: convo.endpoint.requestSettings).inboxRouteKey else { return false }
+        return conversations.first { ChatClient(settings: $0.endpoint.requestSettings).inboxRouteKey == key }?.id == convo.id
+    }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             List {
                 ForEach(conversations) { convo in
                     NavigationLink(value: convo.id) {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(convo.name).font(.headline)
-                            Text(convo.subtitle)
+                            Text(syncErrors[convo.id] ?? convo.subtitle)
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -38,16 +54,20 @@ struct ConversationListView: View {
                 }
             }
             .refreshable {
-                conversations = ConvoStore.load()
+                await refreshMessages()
                 PhoneLink.shared.flushConversations()
             }
             .navigationTitle("鱼信")
             .navigationDestination(for: UUID.self) { id in
                 if let snapshot = conversations.first(where: { $0.id == id }) {
-                    ChatView(convo: binding(for: snapshot), sendingIDs: $sendingIDs)
+                    ChatView(convo: binding(for: snapshot), sendingIDs: $sendingIDs, syncEnabled: isSyncTarget(snapshot))
                 }
             }
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { showPush = true } label: { Image(systemName: "bell") }
+                        .accessibilityLabel("消息通知")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         conversations.append(Conversation(name: "新对话"))
@@ -57,9 +77,68 @@ struct ConversationListView: View {
                     }
                 }
             }
+            .alert("消息通知", isPresented: $showPush) {
+                Button("连接系统通知") { push.enable() }
+                Button("关闭", role: .cancel) {}
+            } message: {
+                Text(push.status)
+            }
+            .onChange(of: push.destination, initial: true) { _, _ in openPushedConversation() }
+            .task(id: SyncTask(active: scenePhase == .active, selections: conversations.map(WatchSelection.init))) {
+                guard scenePhase == .active else { return }
+                while !Task.isCancelled {
+                    await refreshMessages()
+                    openPushedConversation()
+                    let activeRoutes = conversations.filter { $0.sharedThreadID != nil && isSyncTarget($0) }
+                    await push.sync(activeRoutes.map { $0.endpoint.requestSettings })
+                    do { try await Task.sleep(for: .seconds(25)) } catch { return }
+                }
+            }
             .onAppear { PhoneLink.shared.start() }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { PhoneLink.shared.flushConversations() }
+                if phase == .active { PhoneLink.shared.flushConversations(); push.start() }
+            }
+        }
+    }
+
+    private func openPushedConversation() {
+        guard let destination = push.destination,
+              let convo = conversations.first(where: {
+                  $0.sharedThreadID == destination.threadID && $0.endpoint.model == destination.model
+              }) else { return }
+        push.destination = nil
+        path = [convo.id]
+        Task { await refreshMessages() }
+    }
+
+    private func refreshMessages() async {
+        let targets = conversations.filter(isSyncTarget)
+        for target in targets {
+            let client = ChatClient(settings: target.endpoint.requestSettings)
+            var targetThread = target.sharedThreadID
+            var cursor = target.historyCursor ?? 0
+            do {
+                for _ in 0..<5 {
+                    guard !Task.isCancelled else { return }
+                    let page = try await client.fetchHistory(after: cursor, threadID: targetThread)
+                    let legacy = page == nil && targetThread == nil
+                        ? try await client.fetchInbox(after: target.inboxCursor ?? 0) : []
+                    guard !Task.isCancelled, let index = conversations.firstIndex(where: {
+                        $0.id == target.id && $0.endpoint == target.endpoint && isSyncTarget($0)
+                    }) else { break }
+                    let previous = conversations[index]
+                    var next = previous
+                    if let page { next.mergeHistory(page) } else if legacy.count > 0 { next.mergeInbox(legacy) }
+                    if next != previous { conversations[index] = next; save() }
+                    syncErrors[target.id] = nil
+                    guard page?.hasMore == true, let nextCursor = next.historyCursor, nextCursor > cursor else { break }
+                    cursor = nextCursor
+                    targetThread = next.sharedThreadID
+                }
+            } catch {
+                if !Task.isCancelled && conversations.contains(where: { $0.id == target.id && $0.endpoint == target.endpoint }) {
+                    syncErrors[target.id] = error.localizedDescription
+                }
             }
         }
     }
@@ -83,6 +162,7 @@ struct ChatView: View {
     @Binding var convo: Conversation
     @State private var draft = ""
     @Binding var sendingIDs: Set<UUID>
+    let syncEnabled: Bool
     @State private var confirmDiscard = false
     private var busy: Bool { sendingIDs.contains(convo.id) }
     @State private var errorText: String?
@@ -103,7 +183,7 @@ struct ChatView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .onTapGesture { inputFocused = false }
-                .onChange(of: convo.timeline.last?.id) { _, _ in
+                .onChange(of: convo.timeline.last?.id, initial: true) { _, _ in
                     if let last = convo.timeline.last {
                         withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
                     }
@@ -198,9 +278,10 @@ struct ChatView: View {
         sendingIDs.insert(conversationID)
         defer { sendingIDs.remove(conversationID) }
         do {
-            let reply = try await ChatClient(settings: settings).send(history: history, pending: pending)
+            let reply = try await ChatClient(settings: settings).send(history: history, pending: pending,
+                                                                  sync: syncEnabled, threadID: convo.sharedThreadID)
             guard convo.id == conversationID, convo.endpoint.requestSettings == settings else { return }
-            convo.complete(pending.id, reply: reply)
+            convo.complete(pending.id, result: reply)
         } catch {
             errorText = error.localizedDescription
         }

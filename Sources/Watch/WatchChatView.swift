@@ -3,6 +3,7 @@ import SwiftUI
 
 @main
 struct FishWatchWatchApp: App {
+    @WKApplicationDelegateAdaptor(FishPushDelegate.self) private var pushDelegate
     var body: some Scene {
         WindowGroup { WatchConversationList() }
     }
@@ -11,15 +12,22 @@ struct FishWatchWatchApp: App {
 @MainActor
 private struct WatchConversationList: View {
     @ObservedObject private var link = PhoneLink.shared
+    @ObservedObject private var push = PushLink.shared
+    @State private var showPush = false
     @StateObject private var chats = WatchChats()
     @State private var path: [UUID] = []
     @Environment(\.scenePhase) private var scenePhase
 
     private struct InboxRefresh: Equatable {
         let active: Bool
-        let conversations: [WatchConversation]
+        let routes: [WatchSelection]
     }
 
+
+    private func isSyncTarget(_ convo: WatchConversation) -> Bool {
+        guard let key = ChatClient(settings: convo.endpoint.requestSettings).inboxRouteKey else { return false }
+        return link.conversations.first { ChatClient(settings: $0.endpoint.requestSettings).inboxRouteKey == key }?.id == convo.id
+    }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -41,18 +49,38 @@ private struct WatchConversationList: View {
             .navigationTitle("鱼信")
             .navigationDestination(for: UUID.self) { id in
                 if let conversation = link.conversations.first(where: { $0.id == id }) {
-                    WatchChatView(conversation: conversation, chats: chats)
+                    WatchChatView(conversation: conversation, chats: chats, syncEnabled: isSyncTarget(conversation))
                 }
             }
+            .toolbar {
+                ToolbarItem(placement: .automatic) {
+                    Button { showPush = true } label: { Image(systemName: "bell") }
+                        .accessibilityLabel("消息通知")
+                }
+            }
+            .alert("消息通知", isPresented: $showPush) {
+                Button("连接手表推送") { push.enable() }
+                Button("关闭", role: .cancel) {}
+            } message: { Text(push.status) }
             .onAppear { link.start(); link.requestSync() }
-            .task(id: InboxRefresh(active: scenePhase == .active, conversations: link.conversations)) {
+            .onChange(of: push.destination, initial: true) { _, _ in openPushedConversation() }
+            .onChange(of: scenePhase) { _, phase in if phase == .active { push.start() } }
+            .task(id: InboxRefresh(active: scenePhase == .active, routes: link.conversations.map {
+                WatchSelection(conversationID: $0.id, name: $0.name, endpoint: $0.endpoint.requestSettings)
+            })) {
                 guard scenePhase == .active else { return }
-                let conversations = link.conversations
-                guard conversations.contains(where: {
+                guard link.conversations.contains(where: {
                     ChatClient(settings: $0.endpoint.requestSettings).inboxRouteKey != nil
                 }) else { return }
                 while !Task.isCancelled {
-                    await chats.refreshInbox(conversations)
+                    await chats.refreshInbox(link.conversations) { target in
+                        link.conversations.contains { $0.id == target.id && $0.endpoint == target.endpoint }
+                    }
+                    openPushedConversation()
+                    let targets = link.conversations.filter {
+                        chats.threads[$0.id]?.sharedThreadID != nil && isSyncTarget($0)
+                    }
+                    await push.sync(targets.map { $0.endpoint.requestSettings })
                     do { try await Task.sleep(for: .seconds(25)) } catch { return }
                 }
             }
@@ -64,6 +92,15 @@ private struct WatchConversationList: View {
                 }
             }
         }
+    }
+
+    private func openPushedConversation() {
+        guard let destination = push.destination,
+              let conversation = link.conversations.first(where: {
+                  chats.threads[$0.id]?.sharedThreadID == destination.threadID && $0.endpoint.model == destination.model
+              }) else { return }
+        push.destination = nil
+        path = [conversation.id]
     }
 }
 
@@ -123,6 +160,7 @@ private struct WatchConversationRow: View {
 private struct WatchChatView: View {
     let conversation: WatchConversation
     @ObservedObject var chats: WatchChats
+    let syncEnabled: Bool
 
     private var id: UUID { conversation.id }
     private var thread: Conversation? { chats.threads[id] }
@@ -186,16 +224,19 @@ private struct WatchChatView: View {
                         .font(.caption2)
                         .foregroundStyle(.red)
                         .lineLimit(2)
-                    Button("重试") { Task { await chats.send(conversation, retry: true) } }
+                    Button("重试") { Task { await chats.send(conversation, sync: syncEnabled, retry: true) } }
                         .font(.caption2)
                 }
+            }
+            if let error = chats.syncErrors[id] {
+                Text(error).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
             }
             HStack(spacing: 4) {
                 TextField("说点什么", text: draft)
                     .font(.footnote)
                     .disabled(!ready)
                 Button {
-                    Task { await chats.send(conversation) }
+                    Task { await chats.send(conversation, sync: syncEnabled) }
                 } label: {
                     Image(systemName: "paperplane.fill")
                         .font(.footnote)

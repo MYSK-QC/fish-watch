@@ -2,6 +2,11 @@ name: testflight
 
 on:
   workflow_dispatch:
+    inputs:
+      enable_push:
+        description: Both Apple App IDs and distribution profiles support Push Notifications
+        type: boolean
+        default: false
 
 jobs:
   upload:
@@ -10,6 +15,7 @@ jobs:
       KEY_ID: ${{ secrets.ASC_KEY_ID }}
       ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
       TEAM_ID: ${{ secrets.TEAM_ID }}
+      ENABLE_PUSH: ${{ inputs.enable_push || vars.FISHWATCH_SIGN_PUSH == 'true' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -28,6 +34,10 @@ jobs:
       - name: Archive with automatic signing
         run: |
           set -o pipefail
+          push_setting=()
+          if [[ "$ENABLE_PUSH" == "true" ]]; then
+            push_setting+=("CODE_SIGN_ENTITLEMENTS=$PWD/signing/Push.entitlements")
+          fi
           xcodebuild \
             -project FishWatch.xcodeproj \
             -scheme FishWatch \
@@ -41,7 +51,7 @@ jobs:
             CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=YES CODE_SIGN_STYLE=Automatic \
             DEVELOPMENT_TEAM=${TEAM_ID} \
             CURRENT_PROJECT_VERSION=${{ github.run_number }} \
-            archive
+            "${push_setting[@]}" archive
 
       - name: Export IPA
         run: |
@@ -66,6 +76,18 @@ jobs:
             -authenticationKeyID ${KEY_ID} \
             -authenticationKeyIssuerID ${ISSUER_ID}
           ls -lh build/export
+
+      - name: Verify exported push entitlements
+        if: env.ENABLE_PUSH == 'true'
+        run: |
+          unzip -q build/export/FishWatch.ipa -d build/push-check
+          app=build/push-check/Payload/FishWatch.app
+          watch="$(find "$app/Watch" -maxdepth 1 -type d -name '*.app' -print -quit)"
+          test -n "$watch"
+          for bundle in "$app" "$watch"; do
+            codesign -d --entitlements :- "$bundle" > build/entitlements.plist
+            test "$(/usr/libexec/PlistBuddy -c 'Print :aps-environment' build/entitlements.plist)" = production
+          done
 
       - name: Upload to TestFlight
         run: |

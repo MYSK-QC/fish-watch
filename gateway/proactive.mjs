@@ -9,7 +9,7 @@ const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const perRouteLimit = 500;
 const minute = 60_000;
 
-export async function createProactiveInbox(config, { routes, devices, dir, now }) {
+export async function createProactiveInbox(config, { routes, devices, dir, now, onStored }) {
   if (config == null) return null;
   if (!Array.isArray(config) || config.length === 0) throw new Error('Invalid proactive routes');
   const writers = [];
@@ -124,10 +124,11 @@ export async function createProactiveInbox(config, { routes, devices, dir, now }
         return send(res, 400, { error: 'Invalid proactive event' });
       }
       const { status, row } = await append(writer, body.event_id.toLowerCase(), text, [...writer.readers]);
+      if (row) await onStored?.(row);
       return send(res, status, row ? { accepted: true, msg_id: row.msg_id } : { error: 'Event ID already used' });
     } catch {
       return send(res, 500, { error: 'Inbox unavailable' });
     }
   });
-  return { receiver, page };
+  return { receiver, page, existing: () => rows.slice() };
 }

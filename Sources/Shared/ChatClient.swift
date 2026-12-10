@@ -19,10 +19,43 @@ struct ProactiveInboxMessage: Decodable {
     }
 }
 
+struct HistoryMessage: Decodable {
+    let id: UUID
+    let cursor: Int
+    let role: ChatMessage.Role
+    let text: String
+    let atMS: Double
+    let proactive: Bool
+
+    enum CodingKeys: String, CodingKey { case id, cursor, role, text, proactive, atMS = "at_ms" }
+
+    var local: ChatMessage {
+        ChatMessage(role: role, text: text, at: Date(timeIntervalSince1970: atMS / 1000), id: id)
+    }
+}
+
+struct HistoryPage: Decodable {
+    let threadID: UUID
+    let messages: [HistoryMessage]
+    let hasMore: Bool
+    enum CodingKeys: String, CodingKey { case threadID = "thread_id", messages, hasMore = "has_more" }
+}
+
+struct SharedReply: Decodable {
+    let threadID: UUID
+    let reply: HistoryMessage
+    enum CodingKeys: String, CodingKey { case threadID = "thread_id", reply }
+}
+
+struct ChatReply {
+    let text: String
+    let shared: SharedReply?
+}
+
 struct ChatClient {
     var settings: EndpointSettings
 
-    func makeRequest(history: [ChatMessage], pending: ChatMessage) throws -> URLRequest {
+    func makeRequest(history: [ChatMessage], pending: ChatMessage, sync: Bool = false, threadID: UUID? = nil) throws -> URLRequest {
         guard var base = URLComponents(string: settings.baseURL),
               let scheme = base.scheme?.lowercased(), ["https", "http"].contains(scheme),
               let host = base.host, !host.isEmpty, base.user == nil, base.password == nil else {
@@ -42,11 +75,15 @@ struct ChatClient {
         }
         request.timeoutInterval = 90
 
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "model": settings.model,
             "client_msg_id": pending.id.uuidString,
             "messages": (history + [pending]).map { ["role": $0.role.rawValue, "content": $0.text] },
         ]
+        if sync && inboxRouteKey != nil {
+            payload["fishwatch_sync"] = true
+            if let threadID { payload["fishwatch_thread"] = threadID.uuidString }
+        }
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         return request
     }
@@ -94,8 +131,48 @@ struct ChatClient {
         return try JSONDecoder().decode(InboxPage.self, from: data).messages
     }
 
-    func send(history: [ChatMessage], pending: ChatMessage) async throws -> String {
-        let request = try makeRequest(history: history, pending: pending)
+    private func serviceRequest(_ endpoint: String, query: [URLQueryItem] = []) -> URLRequest? {
+        guard var base = inboxBase else { return nil }
+        base.percentEncodedPath = String(base.percentEncodedPath.dropLast("inbox".count)) + endpoint
+        base.queryItems = query.isEmpty ? nil : query
+        guard let url = base.url else { return nil }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        request.setValue("Bearer \(settings.token)", forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    func makeHistoryRequest(after: Int, threadID: UUID?) -> URLRequest? {
+        var query = [URLQueryItem(name: "model", value: settings.model),
+                     URLQueryItem(name: "after", value: String(max(0, after)))]
+        if let threadID { query.append(URLQueryItem(name: "thread", value: threadID.uuidString)) }
+        return serviceRequest("history", query: query)
+    }
+
+    func fetchHistory(after: Int, threadID: UUID?) async throws -> HistoryPage? {
+        guard let request = makeHistoryRequest(after: after, threadID: threadID) else { return nil }
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode
+        if status == 404 || status == 405 { return nil }
+        if status == 409 { throw ChatError(message: "网关会话已更换，请在手机上新建会话。") }
+        guard status == 200 else { throw ChatError(message: "历史同步失败（\(status ?? 0)）") }
+        return try JSONDecoder().decode(HistoryPage.self, from: data)
+    }
+
+    func registerPush(_ token: String?, platform: String, installation: UUID) async throws {
+        guard var request = serviceRequest("push-registration") else { return }
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let payload: [String: Any] = ["token": token as Any? ?? NSNull(), "platform": platform,
+                                      "installation": installation.uuidString.lowercased()]
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (_, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw ChatError(message: "网关未接通此设备的推送")
+        }
+    }
+
+    func send(history: [ChatMessage], pending: ChatMessage, sync: Bool = false, threadID: UUID? = nil) async throws -> ChatReply {
+        let request = try makeRequest(history: history, pending: pending, sync: sync, threadID: threadID)
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw ChatError(message: "没有响应") }
         guard http.statusCode == 200 else {
@@ -109,11 +186,12 @@ struct ChatClient {
                 let message: Message
             }
             let choices: [Choice]
+            let fishwatch_history: SharedReply?
         }
         let reply = try JSONDecoder().decode(Reply.self, from: data)
         guard let text = reply.choices.first?.message.content, !text.isEmpty else {
             throw ChatError(message: "她没说话")
         }
-        return text
+        return ChatReply(text: text, shared: reply.fishwatch_history)
     }
 }
