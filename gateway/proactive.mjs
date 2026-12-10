@@ -2,6 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFile, writeFile, rename, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
+import { maxVoiceBytes, parseVoice } from './voice.mjs';
 
 const bufferOf = value => createHash('sha256').update(value).digest();
 const bearerOf = req => /^Bearer ([^\s]{1,256})$/i.exec(req.headers.authorization ?? '')?.[1];
@@ -9,7 +10,7 @@ const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const perRouteLimit = 500;
 const minute = 60_000;
 
-export async function createProactiveInbox(config, { routes, devices, dir, now, onStored }) {
+export async function createProactiveInbox(config, { routes, devices, dir, now, onStored, voiceStore, acceptsVoice = () => false }) {
   if (config == null) return null;
   if (!Array.isArray(config) || config.length === 0) throw new Error('Invalid proactive routes');
   const writers = [];
@@ -25,7 +26,7 @@ export async function createProactiveInbox(config, { routes, devices, dir, now, 
     if ([...devices, ...writers].some(other => timingSafeEqual(hash, other.hash))) {
       throw new Error('Proactive writer token must be distinct');
     }
-    const writer = { model: entry.model, hash, readers: new Set(entry.deviceIds), recent: [] };
+    const writer = { model: entry.model, hash, readers: new Set(entry.deviceIds), voice: entry.voice === true };
     writers.push(writer);
     byRoute.set(writer.model, writer);
   }
@@ -52,13 +53,16 @@ export async function createProactiveInbox(config, { routes, devices, dir, now, 
     return false;
   }
   const writes = new Map();
-  function append(writer, eventId, text, recipientIds) {
+  function append(writer, eventId, text, recipientIds, voice) {
     const op = pending.then(async () => {
       const old = rows.find(r => r.model === writer.model && r.event_id === eventId);
-      if (old) return old.text === text ? { status: 200, row: old } : { status: 409 };
+      if (old) return old.text === text && old.voice?.sha256 === voice?.meta.sha256
+        ? { status: 200, row: old } : { status: 409 };
+      if (voice && !await voiceStore.save(voice)) return { status: 507 };
       const row = {
         cursor: (rows.at(-1)?.cursor ?? 0) + 1, msg_id: randomUUID(), event_id: eventId,
         model: writer.model, text, at_ms: now(), recipient_ids: recipientIds,
+        ...(voice ? { voice: voice.meta } : {}),
       };
       const excess = rows.filter(r => r.model === row.model).length + 1 - perRouteLimit;
       let removed = 0;
@@ -100,16 +104,21 @@ export async function createProactiveInbox(config, { routes, devices, dir, now, 
   }
   const receiver = createServer(async (req, res) => {
     try {
-      if (req.method !== 'POST' || req.url !== '/internal/proactive') return send(res, 404, { error: 'Unknown endpoint' });
+      const withVoice = req.url === '/internal/proactive-voice';
+      if (req.method !== 'POST' || (!withVoice && req.url !== '/internal/proactive')) return send(res, 404, { error: 'Unknown endpoint' });
       const bearer = bearerOf(req);
       const hash = bearer && bufferOf(bearer);
       const writer = hash && writers.find(entry => timingSafeEqual(entry.hash, hash));
       if (!writer) return send(res, 401, { error: 'Invalid writer token' });
+      if (withVoice && (!writer.voice || !voiceStore || !acceptsVoice(writer.model, writer.readers))) {
+        req.resume();
+        return send(res, 404, { error: 'Voice is not configured for this route' });
+      }
       if (limited(writes, writer.model, 24)) return send(res, 429, { error: 'Writer rate limit exceeded' });
       let chunks = [], length = 0;
       for await (const chunk of req.iterator({ destroyOnReturn: false })) {
         length += chunk.length;
-        if (length > 8192) {
+        if (length > (withVoice ? Math.ceil(maxVoiceBytes / 3) * 4 + 8192 : 8192)) {
           req.resume();
           return send(res, 413, { error: 'Payload too large' });
         }
@@ -120,12 +129,14 @@ export async function createProactiveInbox(config, { routes, devices, dir, now, 
       catch { return send(res, 400, { error: 'Expected JSON' }); }
       const text = typeof body?.text === 'string' ? body.text.trim() : '';
       if (typeof body?.event_id !== 'string' || !uuid.test(body.event_id) ||
-          !text || text.length > 1000 || Object.keys(body).some(k => k !== 'text' && k !== 'event_id')) {
+          !text || text.length > 1000 || Object.keys(body).some(k => k !== 'text' && k !== 'event_id' && (!withVoice || k !== 'audio'))) {
         return send(res, 400, { error: 'Invalid proactive event' });
       }
-      const { status, row } = await append(writer, body.event_id.toLowerCase(), text, [...writer.readers]);
+      const voice = withVoice ? parseVoice(body.audio) : null;
+      if (withVoice && !voice) return send(res, 415, { error: 'Expected a short MP3 or PCM WAV' });
+      const { status, row } = await append(writer, body.event_id.toLowerCase(), text, [...writer.readers], voice);
       if (row) await onStored?.(row);
-      return send(res, status, row ? { accepted: true, msg_id: row.msg_id } : { error: 'Event ID already used' });
+      return send(res, status, row ? { accepted: true, msg_id: row.msg_id } : { error: status === 507 ? 'Voice storage is full' : 'Event ID already used' });
     } catch {
       return send(res, 500, { error: 'Inbox unavailable' });
     }

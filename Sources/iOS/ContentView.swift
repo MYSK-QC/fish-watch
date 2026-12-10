@@ -158,7 +158,10 @@ struct ConversationListView: View {
     private func save() { ConvoStore.save(conversations) }
 }
 
+@MainActor
 struct ChatView: View {
+    @StateObject private var voicePlayback = VoicePlayback()
+    @Environment(\.scenePhase) private var audioPhase
     @Binding var convo: Conversation
     @State private var draft = ""
     @Binding var sendingIDs: Set<UUID>
@@ -217,6 +220,10 @@ struct ChatView: View {
             .padding()
         }
         .navigationTitle(convo.name)
+        .onDisappear { voicePlayback.stop() }
+        .onChange(of: audioPhase) { _, phase in
+            if phase == .background { voicePlayback.stop() }
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("设置") { showSettings = true }
@@ -245,7 +252,13 @@ struct ChatView: View {
     private func bubble(_ message: ChatMessage) -> some View {
         HStack {
             if message.role == .user { Spacer(minLength: 40) }
-            Text(message.text)
+            Group {
+                if message.voice?.valid == true {
+                    VoiceMessageButton(playback: voicePlayback, message: message, settings: convo.endpoint.requestSettings)
+                } else {
+                    Text(message.text)
+                }
+            }
                 .padding(10)
                 .background(message.role == .user ? Color.accentColor.opacity(0.85) : Color(.secondarySystemBackground))
                 .foregroundStyle(message.role == .user ? .white : .primary)

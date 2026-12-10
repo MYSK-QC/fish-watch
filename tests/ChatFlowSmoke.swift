@@ -99,6 +99,16 @@ enum ChatFlowSmoke {
         precondition(body["fishwatch_sync"] as? Bool == true)
         precondition(body["fishwatch_thread"] as? String == threadID.uuidString)
         precondition(client.makeHistoryRequest(after: 3, threadID: threadID)?.url?.path == "/v1/history")
+        let voiceJSON = """
+        {"id":"\(UUID().uuidString)","cursor":4,"role":"assistant","text":"语音文字","at_ms":1700000001000,"proactive":true,"voice":{"format":"wav","bytes":3244,"duration_ms":100}}
+        """
+        let voice = try JSONDecoder().decode(HistoryMessage.self, from: Data(voiceJSON.utf8))
+        precondition(voice.local.voice?.durationMS == 100 && voice.local.text == "语音文字")
+        watch.mergeHistory(HistoryPage(threadID: threadID, messages: [voice], hasMore: false))
+        precondition(watch.messages.last?.voice?.bytes == 3244)
+        let voiceReq = client.makeVoiceRequest(id: voice.id)
+        precondition(voiceReq?.url?.path == "/v1/voice")
+        precondition(voiceReq?.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic")
         print("FishWatch chat smoke checks passed")
     }
 }

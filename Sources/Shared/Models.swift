@@ -1,17 +1,27 @@
 import Foundation
 
+struct VoiceAttachment: Codable, Equatable {
+    let format: String
+    let bytes: Int
+    let durationMS: Int?
+    enum CodingKeys: String, CodingKey { case format, bytes, durationMS = "duration_ms" }
+    var valid: Bool { ["wav", "mp3"].contains(format) && bytes > 0 && bytes <= 1_048_576 }
+}
+
 struct ChatMessage: Identifiable, Codable, Equatable {
     enum Role: String, Codable { case user, assistant }
     let id: UUID
     let role: Role
     var text: String
     var at: Date
+    var voice: VoiceAttachment?
 
-    init(role: Role, text: String, at: Date = Date(), id: UUID = UUID()) {
+    init(role: Role, text: String, at: Date = Date(), id: UUID = UUID(), voice: VoiceAttachment? = nil) {
         self.id = id
         self.role = role
         self.text = text
         self.at = at
+        self.voice = voice?.valid == true ? voice : nil
     }
 }
 

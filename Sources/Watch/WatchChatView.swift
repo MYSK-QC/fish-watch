@@ -158,6 +158,8 @@ private struct WatchConversationRow: View {
 
 @MainActor
 private struct WatchChatView: View {
+    @StateObject private var voicePlayback = VoicePlayback()
+    @Environment(\.scenePhase) private var audioPhase
     let conversation: WatchConversation
     @ObservedObject var chats: WatchChats
     let syncEnabled: Bool
@@ -191,6 +193,10 @@ private struct WatchChatView: View {
             }
         }
         .navigationTitle(conversation.name)
+        .onDisappear { voicePlayback.stop() }
+        .onChange(of: audioPhase) { _, phase in
+            if phase == .background { voicePlayback.stop() }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             composer
         }
@@ -200,7 +206,13 @@ private struct WatchChatView: View {
         let own = message.role == .user
         return HStack(spacing: 0) {
             if own { Spacer(minLength: 20) }
-            Text(message.text)
+            Group {
+                if message.voice?.valid == true {
+                    VoiceMessageButton(playback: voicePlayback, message: message, settings: conversation.endpoint.requestSettings)
+                } else {
+                    Text(message.text)
+                }
+            }
                 .font(.system(size: 13))
                 .foregroundStyle(own ? Color.white : Color.primary)
                 .fixedSize(horizontal: false, vertical: true)

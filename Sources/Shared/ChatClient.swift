@@ -26,11 +26,12 @@ struct HistoryMessage: Decodable {
     let text: String
     let atMS: Double
     let proactive: Bool
+    var voice: VoiceAttachment? = nil
 
-    enum CodingKeys: String, CodingKey { case id, cursor, role, text, proactive, atMS = "at_ms" }
+    enum CodingKeys: String, CodingKey { case id, cursor, role, text, proactive, voice, atMS = "at_ms" }
 
     var local: ChatMessage {
-        ChatMessage(role: role, text: text, at: Date(timeIntervalSince1970: atMS / 1000), id: id)
+        ChatMessage(role: role, text: text, at: Date(timeIntervalSince1970: atMS / 1000), id: id, voice: voice)
     }
 }
 
@@ -139,6 +140,13 @@ struct ChatClient {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
         request.setValue("Bearer \(settings.token)", forHTTPHeaderField: "Authorization")
         return request
+    }
+
+    func makeVoiceRequest(id: UUID) -> URLRequest? {
+        serviceRequest("voice", query: [
+            URLQueryItem(name: "model", value: settings.model),
+            URLQueryItem(name: "id", value: id.uuidString.lowercased()),
+        ])
     }
 
     func makeHistoryRequest(after: Int, threadID: UUID?) -> URLRequest? {

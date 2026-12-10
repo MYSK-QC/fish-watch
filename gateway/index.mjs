@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createProactiveInbox } from './proactive.mjs';
 import { createHistory, uuid } from './history.mjs';
+import { createVoiceStore } from './voice.mjs';
 import { createPush, tokenPattern } from './apns.mjs';
 
 const minute = 60_000;
@@ -145,8 +146,13 @@ export async function createGateway(config, { fetchImpl = fetch, now = Date.now,
 
   await mkdir(dataDir, { recursive: true });
   const history = await createHistory(config.history, { routes, devices: tokens, dir: dataDir });
+  const voiceStore = createVoiceStore(dataDir);
   const push = history && await createPush(config.apns, { dir: dataDir, baseDir, now, transport: pushTransport });
-  const inbox = await createProactiveInbox(config.proactive, { routes, devices: tokens, dir: dataDir, now,
+  const inbox = await createProactiveInbox(config.proactive, { routes, devices: tokens, dir: dataDir, now, voiceStore,
+    acceptsVoice(model, readers) {
+      const thread = history?.byModel.get(model);
+      return Boolean(thread && [...readers].some(id => thread.readers.has(id)));
+    },
     async onStored(event) {
       const rows = await history?.appendProactive([event]);
       if (rows?.length && push) void push.alert(history.byId.get(rows[0].thread_id), rows[0]);
@@ -283,6 +289,21 @@ export async function createGateway(config, { fetchImpl = fetch, now = Date.now,
             message = await operation;
           }
           return sendCompletion(response, message, body.stream === true);
+        }
+        case 'GET /v1/voice': {
+          if (!history) throw new HttpError(404, 'Unknown voice clip');
+          const token = authenticate(request, false);
+          const thread = history.byModel.get(url.searchParams.get('model'));
+          const id = url.searchParams.get('id');
+          if (!thread?.readers.has(token.id) || !uuid.test(id ?? '')) throw new HttpError(404, 'Unknown voice clip');
+          countRead(token.id);
+          const clip = await voiceStore.load(history.voiceFor(thread, id.toLowerCase(), token.id));
+          if (!clip) throw new HttpError(404, 'Unknown voice clip');
+          response.writeHead(200, {
+            'Content-Type': clip.type, 'Content-Length': clip.bytes.length,
+            'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+          });
+          return response.end(clip.bytes);
         }
         case 'GET /v1/history': {
           if (!history) throw new HttpError(404, 'Unknown endpoint');

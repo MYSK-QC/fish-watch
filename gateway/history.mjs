@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { voiceMetadata } from './voice.mjs';
 
 export const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 
@@ -37,7 +38,10 @@ export async function createHistory(config, { routes, devices, dir }) {
     if (error.code !== 'ENOENT') throw error;
   }
   const visible = (row, thread, device) => row.thread_id === thread.id && row.recipient_ids.includes(device);
-  const wire = ({ id, cursor, role, text, at_ms, proactive }) => ({ id, cursor, role, text, at_ms, proactive: !!proactive });
+  const wire = ({ id, cursor, role, text, at_ms, proactive, voice }) => ({
+    id, cursor, role, text, at_ms, proactive: !!proactive,
+    ...(voiceMetadata(voice) ? { voice: { format: voice.format, bytes: voice.bytes, duration_ms: voice.duration_ms } } : {}),
+  });
   const completed = new Map();
   const proactiveIds = new Set();
   const keyFor = (thread, id) => JSON.stringify([thread.id, id.toLowerCase()]);
@@ -78,7 +82,8 @@ export async function createHistory(config, { routes, devices, dir }) {
       const audience = event.recipient_ids.filter(id => thread.readers.has(id));
       if (!audience.length) return [];
       return [{ id: event.msg_id, thread_id: thread.id, model: thread.model, role: 'assistant',
-        text: event.text, at_ms: event.at_ms, recipient_ids: audience, proactive: true }];
+        text: event.text, at_ms: event.at_ms, recipient_ids: audience, proactive: true,
+        ...(voiceMetadata(event.voice) ? { voice: event.voice } : {}) }];
     }));
   }
 
@@ -96,5 +101,6 @@ export async function createHistory(config, { routes, devices, dir }) {
   }
 
   return { byModel, byId, appendProactive, appendReply, page, visible, wire, keyFor,
+    voiceFor: (thread, id, device) => rows.find(r => r.id === id && r.proactive && visible(r, thread, device))?.voice,
     completed: (thread, id) => completed.get(keyFor(thread, id)) };
 }
