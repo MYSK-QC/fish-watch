@@ -1,0 +1,3346 @@
+OpenAI Codex v0.172.0
+--------
+workdir: D:\fish-tools\fish-watch
+model: gpt-6.2-sol
+provider: openai
+approval: never
+sandbox: workspace-write [workdir, /tmp, $TMPDIR]
+reasoning effort: low
+reasoning summaries: none
+session id: 01a25d7c-a8b4-7f30-8fd2-7faaf7e39366
+--------
+user
+读 D:\fish-tools\fish-watch\SPEC-watch-ui.md，按它重做手表端界面（列表页+气泡聊天页+可切换对话），并让 iPhone 通过 WatchConnectivity 同步完整的对话列表。注意保持 iOS 端现有功能不变、能通过编译。写完自己核对 Swift 语法与类型（无法本地 xcodebuild 就逐文件检查）。只改 Sources/Watch 和必要的 Sources/Shared。
+2026-12-10T01:06:23.473633Z ERROR codex_memories_write::phase2: Phase 2 no changes
+codex
+我先读规格和现有 WatchConnectivity 实现，确认手表界面和完整对话同步可以在哪些文件里完成。
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "git status --short; rg --files -g 'AGENTS.md' -g '*.swift' -g '*yml'; Get-Content -Raw -Encoding UTF8 SPEC-watch-ui.md" in D:\fish-tools\fish-watch
+ succeeded in 80ms:
+?? SPEC-watch-ui.md
+?? watchui-last.md
+?? watchui-run.log
+tests\ChatFlowSmoke.swift
+Sources\Watch\WatchChatView.swift
+Sources\Shared\PhoneLink.swift
+Sources\Shared\Models.swift
+Sources\Shared\MessageStore.swift
+Sources\Shared\Conversation.swift
+Sources\Shared\ChatClient.swift
+Sources\iOS\ContentView.swift
+project.yml
+# 手表端 UI 重做（对齐 QQ / 微信手表端）
+
+现状问题（用户截图反馈）：
+1. 手表上消息是纯文本堆叠，输入框和键盘压住内容，气泡没有左右区分。
+2. 手表只能看手机同步过来的“当前对话”，不能切换。
+
+目标：手表端做成和 QQ/微信手表端一致的形态。
+
+## 列表页（watch 首页）
+- 顶部标题“鱼信”
+- 每行：圆形头像（用名字首字+渐变底色）、名字、最后一条消息（单行截断）、时间（HH:mm）
+- 点行进入聊天页
+- 列表数据来自 iPhone 同步的全部对话（id、名字、接口、最后一条消息、时间）
+- 没有对话时显示“先在 iPhone 上新建对话”
+
+## 聊天页
+- 顶部：返回 + 对方名字
+- 消息气泡：自己的靠右（蓝色）、对方靠左（灰色），圆角，字号 13，自动换行
+- 底部：输入框 + 发送按钮；键盘弹出时不遮挡消息（用 safeAreaInset，列表 body 可滚动到最新）
+- 发送中显示“正在发送…”，失败显示红色小字并提供“重试”
+- 进入时加载本地缓存，同时向网关增量拉取（接口见下）
+
+## 数据与同步
+- iPhone 通过 WatchConnectivity 同步“对话列表”（不是单个）：{id, name, endpoint{baseURL, token, model}}
+- 手表本地按 id 存每个对话的消息（UserDefaults/JSON），切换对话保留
+- 网关已有 GET /sessions/{model}/messages?since= 时用它补拉；没有就只用本地缓存（v1 可先本地）
+
+## 约束
+- 只改 Sources/Watch 与必要的 Sources/Shared；不要动 iOS 端现有交互
+- 保持 iOS 能编译、watch target 能编译
+- 不要引入第三方库
+- UI 用 SwiftUI，遵循 watchOS 字体与间距，别用 iOS 尺寸
+
+## 验收
+- 手表列表能显示多个对话并能切换
+- 聊天页气泡左右分明，输入框不遮挡消息
+- 断网时能看本地历史，联网后能发
+
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'Get-ChildItem -Force -Name; Get-ChildItem Sources -Recurse -Filter AGENTS.md; Get-Content -Encoding UTF8 Sources/Shared/*.swift,Sources/Watch/*.swift,Sources/iOS/ContentView.swift,project.yml' in D:\fish-tools\fish-watch
+ succeeded in 119ms:
+.git
+.github
+gateway
+Sources
+tests
+gateway-last.md
+gateway-run.log
+project.yml
+README.md
+SPEC-watch-ui.md
+watchui-last.md
+watchui-run.log
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+struct ChatError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+struct ChatClient {
+    var settings: EndpointSettings
+
+    func makeRequest(history: [ChatMessage], pending: ChatMessage) throws -> URLRequest {
+        guard var base = URLComponents(string: settings.baseURL),
+              let scheme = base.scheme?.lowercased(), ["https", "http"].contains(scheme),
+              let host = base.host, !host.isEmpty, base.user == nil, base.password == nil else {
+            throw ChatError(message: "请填写有效的 HTTP 或 HTTPS 接口地址")
+        }
+        while base.percentEncodedPath.hasSuffix("/") { base.percentEncodedPath.removeLast() }
+        if !base.percentEncodedPath.hasSuffix("/v1") { base.percentEncodedPath += "/v1" }
+        base.percentEncodedPath += "/chat/completions"
+        base.fragment = nil
+        guard let url = base.url else { throw ChatError(message: "接口地址无效") }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !settings.token.isEmpty {
+            request.setValue("Bearer \(settings.token)", forHTTPHeaderField: "Authorization")
+        }
+        request.timeoutInterval = 90
+
+        let payload: [String: Any] = [
+            "model": settings.model,
+            "client_msg_id": pending.id.uuidString,
+            "messages": (history + [pending]).map { ["role": $0.role.rawValue, "content": $0.text] },
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        return request
+    }
+
+    func send(history: [ChatMessage], pending: ChatMessage) async throws -> String {
+        let request = try makeRequest(history: history, pending: pending)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw ChatError(message: "没有响应") }
+        guard http.statusCode == 200 else {
+            let text = String(data: data, encoding: .utf8) ?? ""
+            throw ChatError(message: "接口返回 \(http.statusCode)：\(text.prefix(80))")
+        }
+
+        struct Reply: Decodable {
+            struct Choice: Decodable {
+                struct Message: Decodable { let content: String }
+                let message: Message
+            }
+            let choices: [Choice]
+        }
+        let reply = try JSONDecoder().decode(Reply.self, from: data)
+        guard let text = reply.choices.first?.message.content, !text.isEmpty else {
+            throw ChatError(message: "她没说话")
+        }
+        return text
+    }
+}
+import Foundation
+
+struct ConvoEndpoint: Codable, Equatable {
+    var baseURL: String = ""
+    var token: String = ""
+    var model: String = "ake"
+}
+
+struct Conversation: Identifiable, Codable, Equatable {
+    var id: UUID
+    var name: String
+    var endpoint: ConvoEndpoint
+    var messages: [ChatMessage]
+    var pendingMessage: ChatMessage?
+
+    init(name: String, endpoint: ConvoEndpoint = ConvoEndpoint(), messages: [ChatMessage] = []) {
+        self.id = UUID()
+        self.name = name
+        self.endpoint = endpoint
+        self.messages = messages
+    }
+
+    var timeline: [ChatMessage] {
+        messages + (pendingMessage.map { [$0] } ?? [])
+    }
+
+    var canChangeEndpoint: Bool { messages.isEmpty && pendingMessage == nil }
+
+    mutating func stage(_ text: String) -> ChatMessage? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard pendingMessage == nil, !trimmed.isEmpty else { return nil }
+        let message = ChatMessage(role: .user, text: trimmed)
+        pendingMessage = message
+        return message
+    }
+
+    @discardableResult
+    mutating func complete(_ userMessageID: UUID, reply: String) -> Bool {
+        guard let pendingMessage, pendingMessage.id == userMessageID else { return false }
+        messages.append(pendingMessage)
+        messages.append(ChatMessage(role: .assistant, text: reply))
+        self.pendingMessage = nil
+        return true
+    }
+
+    var subtitle: String {
+        messages.last?.text.replacingOccurrences(of: "\n", with: " ") ?? "还没聊过"
+    }
+}
+
+extension ConvoEndpoint {
+    var requestSettings: EndpointSettings {
+        EndpointSettings(baseURL: baseURL, token: token, model: model)
+    }
+}
+
+struct WatchSelection: Codable, Equatable {
+    let conversationID: UUID?
+    let name: String
+    let endpoint: EndpointSettings
+
+    static let none = WatchSelection(conversationID: nil, name: "", endpoint: EndpointSettings())
+    static let storageKey = "watch.selection.v1"
+
+    init(conversationID: UUID?, name: String, endpoint: EndpointSettings) {
+        self.conversationID = conversationID
+        self.name = name
+        self.endpoint = endpoint
+    }
+
+    init(_ conversation: Conversation) {
+        self.init(conversationID: conversation.id, name: conversation.name,
+                  endpoint: conversation.endpoint.requestSettings)
+    }
+
+    struct HistoryKey: Hashable {
+        let conversationID: UUID
+        let endpoint: EndpointSettings
+    }
+
+    var historyKey: HistoryKey? {
+        guard let conversationID, endpoint.isReady else { return nil }
+        return HistoryKey(conversationID: conversationID, endpoint: endpoint)
+    }
+
+    static func load(from defaults: UserDefaults = .standard) -> WatchSelection {
+        guard let data = defaults.data(forKey: storageKey),
+              let selection = try? JSONDecoder().decode(WatchSelection.self, from: data) else { return .none }
+        return selection
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(self) { defaults.set(data, forKey: Self.storageKey) }
+    }
+}
+
+enum ConvoStore {
+    static let key = "conversations.v1"
+
+    static func load(from defaults: UserDefaults = .standard) -> [Conversation] {
+        guard let data = defaults.data(forKey: key),
+              let rows = try? JSONDecoder().decode([Conversation].self, from: data) else { return [] }
+        return rows
+    }
+
+    static func save(_ conversations: [Conversation], to defaults: UserDefaults = .standard) {
+        guard let data = try? JSONEncoder().encode(conversations) else { return }
+        defaults.set(data, forKey: key)
+    }
+
+    static func seedIfNeeded(from defaults: UserDefaults = .standard) -> [Conversation] {
+        let existing = load(from: defaults)
+        if !existing.isEmpty { return existing }
+        let old = EndpointSettings.load(from: defaults)
+        let base = old.baseURL.isEmpty ? "" : old.baseURL
+        let seeded = [
+            Conversation(name: "溯", endpoint: ConvoEndpoint(baseURL: base, token: old.token, model: "su")),
+            Conversation(name: "阿壳", endpoint: ConvoEndpoint(baseURL: base, token: old.token, model: "ake")),
+        ]
+        save(seeded, to: defaults)
+        return seeded
+    }
+}
+import Foundation
+
+/// 聊天记录本地保存：按模型名分开，重启 App 还在。
+enum MessageStore {
+    static func key(for model: String) -> String { "chat.history.\(model)" }
+
+    static func load(model: String, from defaults: UserDefaults = .standard) -> [ChatMessage] {
+        guard let data = defaults.data(forKey: key(for: model)),
+              let rows = try? JSONDecoder().decode([ChatMessage].self, from: data) else { return [] }
+        return rows
+    }
+
+    static func save(_ messages: [ChatMessage], model: String, to defaults: UserDefaults = .standard) {
+        guard let data = try? JSONEncoder().encode(Array(messages.suffix(200))) else { return }
+        defaults.set(data, forKey: key(for: model))
+    }
+}
+import Foundation
+
+struct ChatMessage: Identifiable, Codable, Equatable {
+    enum Role: String, Codable { case user, assistant }
+    let id: UUID
+    let role: Role
+    var text: String
+    var at: Date
+
+    init(role: Role, text: String, at: Date = Date()) {
+        self.id = UUID()
+        self.role = role
+        self.text = text
+        self.at = at
+    }
+}
+
+struct EndpointSettings: Codable, Hashable {
+    var baseURL: String = ""
+    var token: String = ""
+    var model: String = "ake"
+
+    var isReady: Bool { !baseURL.isEmpty }
+
+    static let storageKey = "endpoint.settings"
+
+    static func load(from defaults: UserDefaults) -> EndpointSettings {
+        guard let data = defaults.data(forKey: storageKey),
+              let value = try? JSONDecoder().decode(EndpointSettings.self, from: data) else {
+            return EndpointSettings()
+        }
+        return value
+    }
+
+    func save(to defaults: UserDefaults) {
+        if let data = try? JSONEncoder().encode(self) {
+            defaults.set(data, forKey: EndpointSettings.storageKey)
+        }
+    }
+}
+import Combine
+import Foundation
+import WatchConnectivity
+
+/// Transfers the selected conversation's settings, not its chat history.
+final class PhoneLink: NSObject, WCSessionDelegate, ObservableObject {
+    static let shared = PhoneLink()
+    @Published private(set) var incoming: WatchSelection?
+    private var started = false
+
+    @MainActor
+    func start() {
+        guard WCSession.isSupported(), !started else { return }
+        started = true
+        let session = WCSession.default
+        session.delegate = self
+        session.activate()
+    }
+
+    #if os(iOS)
+    @MainActor
+    func publish(_ selection: WatchSelection) {
+        selection.save()
+        flushSelection()
+    }
+
+    @MainActor
+    private func flushSelection() {
+        guard WCSession.isSupported(), WCSession.default.activationState == .activated,
+              let data = try? JSONEncoder().encode(WatchSelection.load()) else { return }
+        do {
+            try WCSession.default.updateApplicationContext(["selection": data])
+        } catch {
+            // The latest selection remains saved; activation or selecting the chat again retries it.
+            NSLog("FishWatch could not sync the watch selection.")
+        }
+    }
+
+    func sessionDidBecomeInactive(_ session: WCSession) {}
+    func sessionDidDeactivate(_ session: WCSession) { session.activate() }
+    #endif
+
+    func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
+        guard activationState == .activated else { return }
+        #if os(iOS)
+        DispatchQueue.main.async { self.flushSelection() }
+        #elseif os(watchOS)
+        apply(session.receivedApplicationContext)
+        #endif
+    }
+
+    func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
+        #if os(watchOS)
+        apply(applicationContext)
+        #endif
+    }
+
+    #if os(watchOS)
+    private func apply(_ context: [String: Any]) {
+        guard let data = context["selection"] as? Data,
+              let value = try? JSONDecoder().decode(WatchSelection.self, from: data) else { return }
+        DispatchQueue.main.async {
+            value.save()
+            self.incoming = value
+        }
+    }
+    #endif
+}
+import SwiftUI
+
+@main
+struct FishWatchWatchApp: App {
+    var body: some Scene {
+        WindowGroup {
+            NavigationStack { WatchChatView() }
+        }
+    }
+}
+
+struct WatchChatView: View {
+    @State private var savedSelection = WatchSelection.load()
+    @State private var threads: [WatchSelection.HistoryKey: Conversation] = [:]
+    @State private var sending: Set<WatchSelection.HistoryKey> = []
+    @State private var errors: [WatchSelection.HistoryKey: String] = [:]
+    @State private var drafts: [WatchSelection.HistoryKey: String] = [:]
+    @ObservedObject private var link = PhoneLink.shared
+
+    private var selection: WatchSelection { link.incoming ?? savedSelection }
+    private var key: WatchSelection.HistoryKey? { selection.historyKey }
+    private var currentThread: Conversation? { key.flatMap { threads[$0] } }
+    private var busy: Bool { key.map { sending.contains($0) } ?? false }
+    private var errorText: String? { key.flatMap { errors[$0] } }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            List {
+                if key == nil {
+                    Text("请先在 iPhone 上打开已配置接口的对话。").font(.footnote)
+                }
+                ForEach(currentThread?.timeline ?? []) { message in
+                    Text(message.text)
+                        .font(.footnote)
+                        .foregroundStyle(message.role == .user ? .blue : .primary)
+                        .listRowBackground(Color.clear)
+                        .id(message.id)
+                }
+                if busy {
+                    Text("她正在打字…").font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            .onChange(of: currentThread?.timeline.last?.id) { _, id in
+                if let id { proxy.scrollTo(id, anchor: .bottom) }
+            }
+        }
+        .navigationTitle(selection.name.isEmpty ? "鱼信" : selection.name)
+        .safeAreaInset(edge: .bottom) {
+            VStack(spacing: 4) {
+                if let errorText {
+                    Text(errorText).font(.caption2).foregroundStyle(.red).lineLimit(2)
+                }
+                if currentThread?.pendingMessage != nil, !busy {
+                    Button("重试待确认消息") {
+                        guard let key else { return }
+                        Task { await send(for: key, retry: true) }
+                    }
+                        .font(.footnote)
+                }
+                HStack(spacing: 6) {
+                    TextField("说点什么", text: draftBinding(for: key))
+                        .textFieldStyle(.plain)
+                    Button {
+                        guard let key else { return }
+                        Task { await send(for: key) }
+                    } label: {
+                        Image(systemName: "paperplane.fill")
+                    }
+                    .disabled(key == nil || busy || currentThread?.pendingMessage != nil
+                              || (key.flatMap { drafts[$0] } ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.bottom, 4)
+        }
+        .onAppear {
+            savedSelection = WatchSelection.load()
+            link.start()
+        }
+    }
+
+    private func draftBinding(for key: WatchSelection.HistoryKey?) -> Binding<String> {
+        Binding(
+            get: { key.flatMap { drafts[$0] } ?? "" },
+            set: { if let key { drafts[key] = $0 } }
+        )
+    }
+
+    @MainActor
+    private func send(for key: WatchSelection.HistoryKey, retry: Bool = false) async {
+        guard key == self.key, !sending.contains(key) else { return }
+        var thread = threads[key] ?? Conversation(name: selection.name)
+        let pending: ChatMessage
+        if retry {
+            guard let existing = thread.pendingMessage else { return }
+            pending = existing
+        } else {
+            guard let staged = thread.stage(drafts[key] ?? "") else { return }
+            pending = staged
+            drafts[key] = nil
+        }
+        threads[key] = thread
+        errors[key] = nil
+        sending.insert(key)
+        defer { sending.remove(key) }
+        do {
+            let reply = try await ChatClient(settings: key.endpoint).send(history: thread.messages, pending: pending)
+            if thread.complete(pending.id, reply: reply) { threads[key] = thread }
+        } catch {
+            errors[key] = error.localizedDescription
+        }
+    }
+}
+import SwiftUI
+
+@main
+struct FishWatchApp: App {
+    var body: some Scene {
+        WindowGroup {
+            ConversationListView()
+        }
+    }
+}
+
+struct ConversationListView: View {
+    @State private var conversations: [Conversation] = ConvoStore.seedIfNeeded()
+    @State private var sendingIDs: Set<UUID> = []
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(conversations) { convo in
+                    NavigationLink(value: convo.id) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(convo.name).font(.headline)
+                            Text(convo.subtitle)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .onDelete { indexSet in
+                    conversations.remove(atOffsets: indexSet)
+                    save()
+                    if let selectedID = WatchSelection.load().conversationID,
+                       !conversations.contains(where: { $0.id == selectedID }) {
+                        PhoneLink.shared.publish(.none)
+                    }
+                }
+            }
+            .navigationTitle("鱼信")
+            .navigationDestination(for: UUID.self) { id in
+                if let snapshot = conversations.first(where: { $0.id == id }) {
+                    ChatView(convo: binding(for: snapshot), sendingIDs: $sendingIDs)
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        conversations.append(Conversation(name: "新对话"))
+                        save()
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                }
+            }
+            .onAppear { PhoneLink.shared.start() }
+        }
+    }
+
+    private func binding(for snapshot: Conversation) -> Binding<Conversation> {
+        Binding(
+            get: { conversations.first(where: { $0.id == snapshot.id }) ?? snapshot },
+            set: { updated in
+                guard updated.id == snapshot.id,
+                      let index = conversations.firstIndex(where: { $0.id == snapshot.id }) else { return }
+                conversations[index] = updated
+                save()
+            }
+        )
+    }
+
+    private func save() { ConvoStore.save(conversations) }
+}
+
+struct ChatView: View {
+    @Binding var convo: Conversation
+    @State private var draft = ""
+    @Binding var sendingIDs: Set<UUID>
+    @State private var confirmDiscard = false
+    private var busy: Bool { sendingIDs.contains(convo.id) }
+    @State private var errorText: String?
+    @State private var showSettings = false
+    @FocusState private var inputFocused: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(convo.timeline) { message in
+                            bubble(message).id(message.id)
+                        }
+                        if busy { Text("她正在打字…").font(.footnote).foregroundStyle(.secondary) }
+                    }
+                    .padding()
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .onTapGesture { inputFocused = false }
+                .onChange(of: convo.timeline.last?.id) { _, _ in
+                    if let last = convo.timeline.last {
+                        withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                    }
+                }
+            }
+            if let errorText {
+                Text(errorText).font(.footnote).foregroundStyle(.red).padding(.horizontal)
+            }
+            if convo.pendingMessage != nil, !busy {
+                HStack {
+                    Text("消息待确认").font(.footnote)
+                    Button("重试") { Task { await send(retry: true) } }
+                    Button("从本机放弃", role: .destructive) { confirmDiscard = true }
+                }
+                .padding(.horizontal)
+            }
+            HStack(spacing: 8) {
+                TextField("说点什么…", text: $draft, axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(1...4)
+                    .focused($inputFocused)
+                Button {
+                    inputFocused = false
+                    Task { await send() }
+                } label: {
+                    Image(systemName: "paperplane.fill")
+                }
+                .disabled(busy || convo.pendingMessage != nil || !convo.endpoint.requestSettings.isReady
+                          || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding()
+        }
+        .navigationTitle(convo.name)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("设置") { showSettings = true }
+            }
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") { inputFocused = false }
+            }
+        }
+        .sheet(isPresented: $showSettings) {
+            NavigationStack { ConversationSettingsView(convo: $convo) }
+        }
+        .onAppear { publishToWatch() }
+        .onChange(of: WatchSelection(convo)) { _, _ in publishToWatch() }
+        .confirmationDialog("放弃本机待确认消息？", isPresented: $confirmDiscard, titleVisibility: .visible) {
+            Button("放弃", role: .destructive) {
+                guard !busy else { return }
+                convo.pendingMessage = nil
+                errorText = nil
+            }
+        } message: {
+            Text("服务端可能已经收到了这条消息。建议先重试，避免重复发送。")
+        }
+    }
+
+    private func bubble(_ message: ChatMessage) -> some View {
+        HStack {
+            if message.role == .user { Spacer(minLength: 40) }
+            Text(message.text)
+                .padding(10)
+                .background(message.role == .user ? Color.accentColor.opacity(0.85) : Color(.secondarySystemBackground))
+                .foregroundStyle(message.role == .user ? .white : .primary)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            if message.role == .assistant { Spacer(minLength: 40) }
+        }
+    }
+
+    @MainActor
+    private func publishToWatch() {
+        PhoneLink.shared.publish(WatchSelection(convo))
+    }
+
+    @MainActor
+    private func send(retry: Bool = false) async {
+        let conversationID = convo.id
+        let settings = convo.endpoint.requestSettings
+        guard settings.isReady, !sendingIDs.contains(conversationID) else { return }
+        let pending: ChatMessage
+        if retry {
+            guard let existing = convo.pendingMessage else { return }
+            pending = existing
+        } else {
+            guard let staged = convo.stage(draft) else { return }
+            pending = staged
+            draft = ""
+        }
+        errorText = nil
+        let history = convo.messages
+        sendingIDs.insert(conversationID)
+        defer { sendingIDs.remove(conversationID) }
+        do {
+            let reply = try await ChatClient(settings: settings).send(history: history, pending: pending)
+            guard convo.id == conversationID, convo.endpoint.requestSettings == settings else { return }
+            convo.complete(pending.id, reply: reply)
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+}
+
+struct ConversationSettingsView: View {
+    @Binding var convo: Conversation
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var base = ""
+    @State private var token = ""
+    @State private var model = ""
+
+    var body: some View {
+        Form {
+            Section("名称") {
+                TextField("比如 溯 / 阿壳", text: $name)
+            }
+            Section("接口") {
+                TextField("https://…/v1", text: $base)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                SecureField("令牌", text: $token)
+                TextField("模型名（su / ake）", text: $model)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
+            .disabled(!convo.canChangeEndpoint)
+            Section {
+                Button("保存并返回") {
+                    convo.name = name.isEmpty ? convo.name : name
+                    if convo.canChangeEndpoint {
+                        convo.endpoint.baseURL = base.trimmingCharacters(in: .whitespacesAndNewlines)
+                        convo.endpoint.token = token
+                        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmedModel.isEmpty { convo.endpoint.model = trimmedModel }
+                    }
+                    dismiss()
+                }
+                Text(convo.canChangeEndpoint
+                     ? "每个对话可以填不同的地址和模型；地址填到 /v1 为止。"
+                     : "已有聊天记录或待确认消息。更换接口、令牌或模型时，请返回列表新建对话。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("对话设置")
+        .onAppear {
+            name = convo.name
+            base = convo.endpoint.baseURL
+            token = convo.endpoint.token
+            model = convo.endpoint.model
+        }
+    }
+}
+name: FishWatch
+options:
+  bundleIdPrefix: com.mysk
+  deploymentTarget:
+    iOS: "17.0"
+    watchOS: "10.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+targets:
+  FishWatch:
+    type: application
+    platform: iOS
+    sources: [Sources/iOS, Sources/Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mysk.fishwatch
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait"
+        TARGETED_DEVICE_FAMILY: "1"
+    dependencies:
+      - target: FishWatchWatch
+        embed: true
+  FishWatchWatch:
+    type: application
+    platform: watchOS
+    sources: [Sources/Watch, Sources/Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mysk.fishwatch.watchkitapp
+        GENERATE_INFOPLIST_FILE: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_KEY_WKWatchOnly: NO
+        INFOPLIST_KEY_WKCompanionAppBundleIdentifier: com.mysk.fishwatch
+        TARGETED_DEVICE_FAMILY: "4"
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "rg -n 'sessions|since|messages' gateway -g '*.py' -g '*.js' -g '*.ts'; Get-Command swift, xcodebuild, python, node -ErrorAction SilentlyContinue | Select-Object Name,Source; Get-Content -Encoding UTF8 tests/ChatFlowSmoke.swift; rg --files gateway .github" in D:\fish-tools\fish-watch
+ succeeded in 181ms:
+
+.github\workflows\testflight.yml
+.github\workflows\probe.yml
+.github\workflows\build.yml
+gateway\test\gateway.test.mjs
+gateway\SPEC.md
+gateway\README.md
+gateway\package.json
+gateway\NOTES.md
+gateway\index.mjs
+gateway\gateway.log
+gateway\config.example.json
+Name       Source                                                         
+----       ------                                                         
+python.exe C:\Users\DFY\AppData\Local\Programs\Python\Python312\python.exe
+node.exe   C:\Program Files\nodejs\node.exe                               
+import Foundation
+
+@main
+enum ChatFlowSmoke {
+    static func main() throws {
+        let suite = "fishwatch-smoke-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var su = Conversation(name: "Su", endpoint: ConvoEndpoint(baseURL: "https://first.invalid/v1/", token: "synthetic", model: "su"))
+        let ake = Conversation(name: "Ake", endpoint: ConvoEndpoint(baseURL: "https://first.invalid/v1", token: "synthetic", model: "ake"))
+        let old = try JSONEncoder().encode([su])
+        defaults.set(old, forKey: ConvoStore.key)
+        precondition(ConvoStore.load(from: defaults).first?.pendingMessage == nil)
+        precondition(su.canChangeEndpoint)
+
+        let pending = su.stage("  synthetic message  ")!
+        precondition(pending.text == "synthetic message")
+        precondition(!su.canChangeEndpoint && su.timeline.count == 1 && su.messages.isEmpty)
+        precondition(su.stage("should not duplicate") == nil)
+        ConvoStore.save([su, ake], to: defaults)
+        let restored = ConvoStore.load(from: defaults)
+        precondition(restored.first?.pendingMessage?.id == pending.id)
+        precondition(restored.last?.timeline.isEmpty == true)
+
+        let client = ChatClient(settings: su.endpoint.requestSettings)
+        let first = try client.makeRequest(history: su.messages, pending: pending)
+        let retry = try client.makeRequest(history: restored[0].messages, pending: restored[0].pendingMessage!)
+        let firstBody = try JSONSerialization.jsonObject(with: first.httpBody!) as! [String: Any]
+        let retryBody = try JSONSerialization.jsonObject(with: retry.httpBody!) as! [String: Any]
+        precondition(first.url?.absoluteString == "https://first.invalid/v1/chat/completions")
+        precondition(firstBody["client_msg_id"] as? String == pending.id.uuidString)
+        precondition(retryBody["client_msg_id"] as? String == pending.id.uuidString)
+        precondition((retryBody["messages"] as? [[String: String]])?.count == 1)
+
+        let before = WatchSelection(su)
+        before.save(to: defaults)
+        precondition(WatchSelection.load(from: defaults) == before)
+        var changed = su
+        changed.endpoint.baseURL = "https://second.invalid/v1"
+        precondition(WatchSelection(changed).historyKey != before.historyKey)
+        changed = su
+        changed.name = "Renamed"
+        precondition(WatchSelection(changed).historyKey == before.historyKey)
+        precondition(WatchSelection(ake).historyKey != before.historyKey)
+        WatchSelection.none.save(to: defaults)
+        precondition(WatchSelection.load(from: defaults).historyKey == nil)
+
+        let firstKey = before.historyKey!
+        let secondKey = WatchSelection(ake).historyKey!
+        var watchThreads = [firstKey: su, secondKey: ake]
+        precondition(watchThreads[firstKey]!.complete(pending.id, reply: "synthetic reply"))
+        precondition(watchThreads[firstKey]!.timeline.count == 2 && watchThreads[secondKey]!.timeline.isEmpty)
+        precondition(!watchThreads[firstKey]!.complete(pending.id, reply: "duplicate reply"))
+
+        precondition(!su.complete(UUID(), reply: "wrong reply"))
+        precondition(su.complete(pending.id, reply: "right reply"))
+        precondition(su.timeline.count == 2 && su.pendingMessage == nil && !su.canChangeEndpoint)
+        print("FishWatch chat smoke checks passed")
+    }
+}
+
+
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "rg -n 'sessions|since|route|pathname' gateway/index.mjs; Get-Content .github/workflows/build.yml; Get-Command wsl -ErrorAction SilentlyContinue; git ls-files Sources" in D:\fish-tools\fish-watch
+ succeeded in 101ms:
+84:async function requestUpstream(fetchImpl, route, payload, userText) {
+85:  const upstream = new URL('http://127.0.0.1:' + route.port);
+87:  const openai = route.protocol === 'openai';
+89:    upstream.pathname = '/v1/chat/completions';
+95:        ...(route.internalToken ? { Authorization: 'Bearer ' + route.internalToken } : {}),
+100:    upstream.pathname = '/aurabot/api/ext/watchapi/watch';
+102:    upstream.searchParams.set('token', route.internalToken);
+124:  const routes = new Map(config.routes.map(route => {
+125:    if (typeof route.id !== 'string' || !Number.isInteger(route.port) || route.port < 1 || route.port > 65535 ||
+126:        ![undefined, 'watchapi', 'openai'].includes(route.protocol) ||
+127:        (route.protocol !== 'openai' && typeof route.internalToken !== 'string')) {
+128:      throw new Error('Invalid route configuration');
+130:    return [route.id, route];
+138:  if (new Set(tokens.map(token => token.id)).size !== tokens.length || routes.size !== config.routes.length) {
+175:  async function generate(route, body, token) {
+177:    const answer = await requestUpstream(fetchImpl, route, body, userText);
+180:      const user = { conversation: route.id, msg_id: randomUUID(), role: 'user', text: userText, at };
+182:        conversation: route.id, msg_id: 'chatcmpl-' + randomUUID(), role: 'assistant', text: answer, at,
+195:      const endpoint = request.method + ' ' + url.pathname;
+198:          return json(response, 200, { ok: true, routes: routes.size });
+202:            data: Array.from(routes.values(), ({ id, label }) => ({ id, object: 'model', created: 0, owned_by: 'fishwatch', label })),
+210:          const route = routes.get(body.model);
+211:          if (!route) throw new HttpError(404, 'Unknown model');
+217:              operation = generate(route, body, token).finally(() => pending.delete(key));
+227:          if (model !== null && !routes.has(model)) throw new HttpError(404, 'Unknown model');
+230:          const since = url.searchParams.get('since');
+231:          const start = since === null ? 0 : ordered.findIndex(message => message.msg_id === since) + 1;
+name: build
+
+on:
+  push:
+    branches: [main, review/fishwatch-chat-reliability]
+  workflow_dispatch:
+
+jobs:
+  ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Test chat state and request handling
+        run: bash tests/smoke.sh
+
+      - name: Build unsigned archive
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project FishWatch.xcodeproj \
+            -scheme FishWatch \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/FishWatch.xcarchive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            archive
+          test -d build/FishWatch.xcarchive
+
+      - name: Pack unsigned IPA
+        run: |
+          mkdir -p build/Payload
+          cp -R build/FishWatch.xcarchive/Products/Applications/FishWatch.app build/Payload/
+          cd build && zip -qry FishWatch-unsigned.ipa Payload
+          ls -lh FishWatch-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FishWatch-unsigned-ipa
+          path: build/FishWatch-unsigned.ipa
+
+CommandType     Name                                               Version    Source                                   
+-----------     ----                                               -------    ------                                   
+Application     wsl.exe                                            10.0.26... C:\WINDOWS\system32\wsl.exe              
+Sources/Shared/ChatClient.swift
+Sources/Shared/Conversation.swift
+Sources/Shared/MessageStore.swift
+Sources/Shared/Models.swift
+Sources/Shared/PhoneLink.swift
+Sources/Watch/Assets.xcassets/AppIcon.appiconset/Contents.json
+Sources/Watch/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+Sources/Watch/Assets.xcassets/Contents.json
+Sources/Watch/WatchChatView.swift
+Sources/iOS/Assets.xcassets/AppIcon.appiconset/Contents.json
+Sources/iOS/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+Sources/iOS/Assets.xcassets/Contents.json
+Sources/iOS/ContentView.swift
+
+
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "Get-Content gateway/index.mjs | Select-Object -Skip 172 -First 75; rg -n 'history|messages|since' gateway/README.md; wsl -l -q; Get-ChildItem 'C:/Library/Developer/Toolchains' -ErrorAction SilentlyContinue" in D:\fish-tools\fish-watch
+ exited 1 in 115ms:
+  }
+
+  async function generate(route, body, token) {
+    const userText = latestUserText(body.messages);
+    const answer = await requestUpstream(fetchImpl, route, body, userText);
+    return persist(async () => {
+      const at = new Date(now()).toISOString();
+      const user = { conversation: route.id, msg_id: randomUUID(), role: 'user', text: userText, at };
+      const assistant = {
+        conversation: route.id, msg_id: 'chatcmpl-' + randomUUID(), role: 'assistant', text: answer, at,
+        request: { device: token.id, id: body.client_msg_id },
+      };
+      await appendFile(messageFile, JSON.stringify(user) + '\n' + JSON.stringify(assistant) + '\n', 'utf8');
+      messages.push(user, assistant);
+      completed.set(keyFor(token.id, body.client_msg_id), assistant);
+      return assistant;
+    });
+  }
+
+  return createServer(async (request, response) => {
+    try {
+      const url = new URL(request.url, 'http://127.0.0.1');
+      const endpoint = request.method + ' ' + url.pathname;
+      switch (endpoint) {
+        case 'GET /health':
+          return json(response, 200, { ok: true, routes: routes.size });
+        case 'GET /v1/models':
+          return json(response, 200, {
+            object: 'list',
+            data: Array.from(routes.values(), ({ id, label }) => ({ id, object: 'model', created: 0, owned_by: 'fishwatch', label })),
+          });
+        case 'POST /v1/chat/completions': {
+          const token = authenticate(request);
+          const body = await readBody(request);
+          if (typeof body.client_msg_id !== 'string' || !body.client_msg_id.trim()) {
+            throw new HttpError(400, 'client_msg_id is required');
+          }
+          const route = routes.get(body.model);
+          if (!route) throw new HttpError(404, 'Unknown model');
+          const key = keyFor(token.id, body.client_msg_id);
+          let message = completed.get(key);
+          if (!message) {
+            let operation = pending.get(key);
+            if (!operation) {
+              operation = generate(route, body, token).finally(() => pending.delete(key));
+              pending.set(key, operation);
+            }
+            message = await operation;
+          }
+          return sendCompletion(response, message, body.stream === true);
+        }
+        case 'GET /messages': {
+          authenticate(request);
+          const model = url.searchParams.get('model');
+          if (model !== null && !routes.has(model)) throw new HttpError(404, 'Unknown model');
+          const selected = messages.filter(message => model === null || message.conversation === model);
+          const ordered = selected.sort((first, second) => first.at.localeCompare(second.at));
+          const since = url.searchParams.get('since');
+          const start = since === null ? 0 : ordered.findIndex(message => message.msg_id === since) + 1;
+          const page = ordered.slice(start, start + 200).map(({ request, ...message }) => message);
+          return json(response, 200, { messages: page });
+        }
+        case 'POST /devices': {
+          const token = authenticate(request);
+          const { device_id = token.id, apns_token, platform } = await readBody(request);
+          if (![device_id, apns_token, platform].every(value => typeof value === 'string' && value.trim())) {
+            throw new HttpError(400, 'device_id, apns_token and platform must be nonempty strings');
+          }
+          const device = { device_id, apns_token, platform };
+          await persist(async () => {
+            const next = new Map(devices).set(device_id, device);
+            const temporary = devicesFile + '.' + randomUUID() + '.tmp';
+            try {
+              await writeFile(temporary, JSON.stringify([...next.values()], null, 2) + '\n', { mode: 0o600 });
+              await rename(temporary, devicesFile);
+29:| GET `/messages?since=<msg_id>&model=<id>` | 补拉游标之后最多 200 条消息。下一页用本页最后一条的 `msg_id` |
+*g�[ň�(u�N  L i n u x   �v  W i n d o w s   P[�|�~0�S�ǏЏL�   w s l . e x e   - - i n s t a l l    ۏL��[ň0  
+ 	gsQ��~�Oo`������  h t t p s : / / a k a . m s / w s l i n s t a l l   
+ 
+codex
+iPhone 的新增、删除、设置修改和消息更新都经过同一个保存入口。我会从那里推送完整列表，保留现有 iOS 界面。仓库网关没有规格指定的 `/sessions/{model}/messages` 路由，手表聊天页会按规格的 v1 方案读取本地历史。
+apply patch
+patch: completed
+D:\fish-tools\fish-watch\Sources\Shared\Conversation.swift
+D:\fish-tools\fish-watch\Sources\Shared\PhoneLink.swift
+diff --git a/Sources/Shared/Conversation.swift b/Sources/Shared/Conversation.swift
+index b71a4b95902f589c5eefeef35d4e0e23ccf601e6..89d49c94fe95f8ed69bdaf70eda135e1472dd3ff
+--- a/Sources/Shared/Conversation.swift
++++ b/Sources/Shared/Conversation.swift
+@@ -106,6 +106,11 @@
+     static func save(_ conversations: [Conversation], to defaults: UserDefaults = .standard) {
+         guard let data = try? JSONEncoder().encode(conversations) else { return }
+         defaults.set(data, forKey: key)
++        #if os(iOS)
++        if defaults === UserDefaults.standard {
++            DispatchQueue.main.async { PhoneLink.shared.flushConversations() }
++        }
++        #endif
+     }
+ 
+     static func seedIfNeeded(from defaults: UserDefaults = .standard) -> [Conversation] {
+@@ -121,3 +126,20 @@
+         return seeded
+     }
+ }
++
++struct WatchConversation: Identifiable, Codable, Equatable {
++    let id: UUID
++    let name: String
++    let endpoint: ConvoEndpoint
++    let lastMessage: String?
++    let lastMessageAt: Date?
++
++    init(_ conversation: Conversation) {
++        id = conversation.id
++        name = conversation.name
++        endpoint = conversation.endpoint
++        let last = conversation.pendingMessage ?? conversation.messages.last
++        lastMessage = last?.text
++        lastMessageAt = last?.at
++    }
++}
+diff --git a/Sources/Shared/PhoneLink.swift b/Sources/Shared/PhoneLink.swift
+index a793d68dcf2e47caf81f74ddd974116e19b6d6d1..b22a554465b4ac7d65376c47743de667b7a96a37
+--- a/Sources/Shared/PhoneLink.swift
++++ b/Sources/Shared/PhoneLink.swift
+@@ -2,10 +2,16 @@
+ import Foundation
+ import WatchConnectivity
+ 
+-/// Transfers the selected conversation's settings, not its chat history.
+ final class PhoneLink: NSObject, WCSessionDelegate, ObservableObject {
+     static let shared = PhoneLink()
+-    @Published private(set) var incoming: WatchSelection?
++    #if os(watchOS)
++    private static let conversationsKey = "watch.conversations.v1"
++    @Published private(set) var conversations: [WatchConversation] = {
++        guard let data = UserDefaults.standard.data(forKey: PhoneLink.conversationsKey),
++              let rows = try? JSONDecoder().decode([WatchConversation].self, from: data) else { return [] }
++        return rows
++    }()
++    #endif
+     private var started = false
+ 
+     @MainActor
+@@ -21,18 +27,18 @@
+     @MainActor
+     func publish(_ selection: WatchSelection) {
+         selection.save()
+-        flushSelection()
++        flushConversations()
+     }
+ 
+     @MainActor
+-    private func flushSelection() {
++    func flushConversations() {
+         guard WCSession.isSupported(), WCSession.default.activationState == .activated,
+-              let data = try? JSONEncoder().encode(WatchSelection.load()) else { return }
++              let list = try? JSONEncoder().encode(ConvoStore.load().map { WatchConversation($0) }),
++              let selection = try? JSONEncoder().encode(WatchSelection.load()) else { return }
+         do {
+-            try WCSession.default.updateApplicationContext(["selection": data])
++            try WCSession.default.updateApplicationContext(["conversations": list, "selection": selection])
+         } catch {
+-            // The latest selection remains saved; activation or selecting the chat again retries it.
+-            NSLog("FishWatch could not sync the watch selection.")
++            NSLog("FishWatch could not sync watch conversations.")
+         }
+     }
+ 
+@@ -43,7 +49,7 @@
+     func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
+         guard activationState == .activated else { return }
+         #if os(iOS)
+-        DispatchQueue.main.async { self.flushSelection() }
++        DispatchQueue.main.async { self.flushConversations() }
+         #elseif os(watchOS)
+         apply(session.receivedApplicationContext)
+         #endif
+@@ -57,11 +63,11 @@
+ 
+     #if os(watchOS)
+     private func apply(_ context: [String: Any]) {
+-        guard let data = context["selection"] as? Data,
+-              let value = try? JSONDecoder().decode(WatchSelection.self, from: data) else { return }
++        guard let data = context["conversations"] as? Data,
++              let rows = try? JSONDecoder().decode([WatchConversation].self, from: data) else { return }
+         DispatchQueue.main.async {
+-            value.save()
+-            self.incoming = value
++            UserDefaults.standard.set(data, forKey: Self.conversationsKey)
++            self.conversations = rows
+         }
+     }
+     #endif
+
+apply patch
+patch: completed
+D:\fish-tools\fish-watch\Sources\Watch\WatchChatView.swift
+diff --git a/Sources/Shared/Conversation.swift b/Sources/Shared/Conversation.swift
+index b71a4b95902f589c5eefeef35d4e0e23ccf601e6..89d49c94fe95f8ed69bdaf70eda135e1472dd3ff
+--- a/Sources/Shared/Conversation.swift
++++ b/Sources/Shared/Conversation.swift
+@@ -106,6 +106,11 @@
+     static func save(_ conversations: [Conversation], to defaults: UserDefaults = .standard) {
+         guard let data = try? JSONEncoder().encode(conversations) else { return }
+         defaults.set(data, forKey: key)
++        #if os(iOS)
++        if defaults === UserDefaults.standard {
++            DispatchQueue.main.async { PhoneLink.shared.flushConversations() }
++        }
++        #endif
+     }
+ 
+     static func seedIfNeeded(from defaults: UserDefaults = .standard) -> [Conversation] {
+@@ -121,3 +126,20 @@
+         return seeded
+     }
+ }
++
++struct WatchConversation: Identifiable, Codable, Equatable {
++    let id: UUID
++    let name: String
++    let endpoint: ConvoEndpoint
++    let lastMessage: String?
++    let lastMessageAt: Date?
++
++    init(_ conversation: Conversation) {
++        id = conversation.id
++        name = conversation.name
++        endpoint = conversation.endpoint
++        let last = conversation.pendingMessage ?? conversation.messages.last
++        lastMessage = last?.text
++        lastMessageAt = last?.at
++    }
++}
+diff --git a/Sources/Shared/PhoneLink.swift b/Sources/Shared/PhoneLink.swift
+index a793d68dcf2e47caf81f74ddd974116e19b6d6d1..b22a554465b4ac7d65376c47743de667b7a96a37
+--- a/Sources/Shared/PhoneLink.swift
++++ b/Sources/Shared/PhoneLink.swift
+@@ -2,10 +2,16 @@
+ import Foundation
+ import WatchConnectivity
+ 
+-/// Transfers the selected conversation's settings, not its chat history.
+ final class PhoneLink: NSObject, WCSessionDelegate, ObservableObject {
+     static let shared = PhoneLink()
+-    @Published private(set) var incoming: WatchSelection?
++    #if os(watchOS)
++    private static let conversationsKey = "watch.conversations.v1"
++    @Published private(set) var conversations: [WatchConversation] = {
++        guard let data = UserDefaults.standard.data(forKey: PhoneLink.conversationsKey),
++              let rows = try? JSONDecoder().decode([WatchConversation].self, from: data) else { return [] }
++        return rows
++    }()
++    #endif
+     private var started = false
+ 
+     @MainActor
+@@ -21,18 +27,18 @@
+     @MainActor
+     func publish(_ selection: WatchSelection) {
+         selection.save()
+-        flushSelection()
++        flushConversations()
+     }
+ 
+     @MainActor
+-    private func flushSelection() {
++    func flushConversations() {
+         guard WCSession.isSupported(), WCSession.default.activationState == .activated,
+-              let data = try? JSONEncoder().encode(WatchSelection.load()) else { return }
++              let list = try? JSONEncoder().encode(ConvoStore.load().map { WatchConversation($0) }),
++              let selection = try? JSONEncoder().encode(WatchSelection.load()) else { return }
+         do {
+-            try WCSession.default.updateApplicationContext(["selection": data])
++            try WCSession.default.updateApplicationContext(["conversations": list, "selection": selection])
+         } catch {
+-            // The latest selection remains saved; activation or selecting the chat again retries it.
+-            NSLog("FishWatch could not sync the watch selection.")
++            NSLog("FishWatch could not sync watch conversations.")
+         }
+     }
+ 
+@@ -43,7 +49,7 @@
+     func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
+         guard activationState == .activated else { return }
+         #if os(iOS)
+-        DispatchQueue.main.async { self.flushSelection() }
++        DispatchQueue.main.async { self.flushConversations() }
+         #elseif os(watchOS)
+         apply(session.receivedApplicationContext)
+         #endif
+@@ -57,11 +63,11 @@
+ 
+     #if os(watchOS)
+     private func apply(_ context: [String: Any]) {
+-        guard let data = context["selection"] as? Data,
+-              let value = try? JSONDecoder().decode(WatchSelection.self, from: data) else { return }
++        guard let data = context["conversations"] as? Data,
++              let rows = try? JSONDecoder().decode([WatchConversation].self, from: data) else { return }
+         DispatchQueue.main.async {
+-            value.save()
+-            self.incoming = value
++            UserDefaults.standard.set(data, forKey: Self.conversationsKey)
++            self.conversations = rows
+         }
+     }
+     #endif
+diff --git a/Sources/Watch/WatchChatView.swift b/Sources/Watch/WatchChatView.swift
+deleted file mode 100644
+index 640a2c18b42aba0832b72ee2459b4b30ea3c03e4..0000000000000000000000000000000000000000
+--- a/Sources/Watch/WatchChatView.swift
++++ /dev/null
+@@ -1,113 +0,0 @@
+-import SwiftUI
+-
+-@main
+-struct FishWatchWatchApp: App {
+-    var body: some Scene {
+-        WindowGroup {
+-            NavigationStack { WatchChatView() }
+-        }
+-    }
+-}
+-
+-struct WatchChatView: View {
+-    @State private var savedSelection = WatchSelection.load()
+-    @State private var threads: [WatchSelection.HistoryKey: Conversation] = [:]
+-    @State private var sending: Set<WatchSelection.HistoryKey> = []
+-    @State private var errors: [WatchSelection.HistoryKey: String] = [:]
+-    @State private var drafts: [WatchSelection.HistoryKey: String] = [:]
+-    @ObservedObject private var link = PhoneLink.shared
+-
+-    private var selection: WatchSelection { link.incoming ?? savedSelection }
+-    private var key: WatchSelection.HistoryKey? { selection.historyKey }
+-    private var currentThread: Conversation? { key.flatMap { threads[$0] } }
+-    private var busy: Bool { key.map { sending.contains($0) } ?? false }
+-    private var errorText: String? { key.flatMap { errors[$0] } }
+-
+-    var body: some View {
+-        ScrollViewReader { proxy in
+-            List {
+-                if key == nil {
+-                    Text("请先在 iPhone 上打开已配置接口的对话。").font(.footnote)
+-                }
+-                ForEach(currentThread?.timeline ?? []) { message in
+-                    Text(message.text)
+-                        .font(.footnote)
+-                        .foregroundStyle(message.role == .user ? .blue : .primary)
+-                        .listRowBackground(Color.clear)
+-                        .id(message.id)
+-                }
+-                if busy {
+-                    Text("她正在打字…").font(.footnote).foregroundStyle(.secondary)
+-                }
+-            }
+-            .onChange(of: currentThread?.timeline.last?.id) { _, id in
+-                if let id { proxy.scrollTo(id, anchor: .bottom) }
+-            }
+-        }
+-        .navigationTitle(selection.name.isEmpty ? "鱼信" : selection.name)
+-        .safeAreaInset(edge: .bottom) {
+-            VStack(spacing: 4) {
+-                if let errorText {
+-                    Text(errorText).font(.caption2).foregroundStyle(.red).lineLimit(2)
+-                }
+-                if currentThread?.pendingMessage != nil, !busy {
+-                    Button("重试待确认消息") {
+-                        guard let key else { return }
+-                        Task { await send(for: key, retry: true) }
+-                    }
+-                        .font(.footnote)
+-                }
+-                HStack(spacing: 6) {
+-                    TextField("说点什么", text: draftBinding(for: key))
+-                        .textFieldStyle(.plain)
+-                    Button {
+-                        guard let key else { return }
+-                        Task { await send(for: key) }
+-                    } label: {
+-                        Image(systemName: "paperplane.fill")
+-                    }
+-                    .disabled(key == nil || busy || currentThread?.pendingMessage != nil
+-                              || (key.flatMap { drafts[$0] } ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+-                }
+-            }
+-            .padding(.horizontal, 6)
+-            .padding(.bottom, 4)
+-        }
+-        .onAppear {
+-            savedSelection = WatchSelection.load()
+-            link.start()
+-        }
+-    }
+-
+-    private func draftBinding(for key: WatchSelection.HistoryKey?) -> Binding<String> {
+-        Binding(
+-            get: { key.flatMap { drafts[$0] } ?? "" },
+-            set: { if let key { drafts[key] = $0 } }
+-        )
+-    }
+-
+-    @MainActor
+-    private func send(for key: WatchSelection.HistoryKey, retry: Bool = false) async {
+-        guard key == self.key, !sending.contains(key) else { return }
+-        var thread = threads[key] ?? Conversation(name: selection.name)
+-        let pending: ChatMessage
+-        if retry {
+-            guard let existing = thread.pendingMessage else { return }
+-            pending = existing
+-        } else {
+-            guard let staged = thread.stage(drafts[key] ?? "") else { return }
+-            pending = staged
+-            drafts[key] = nil
+-        }
+-        threads[key] = thread
+-        errors[key] = nil
+-        sending.insert(key)
+-        defer { sending.remove(key) }
+-        do {
+-            let reply = try await ChatClient(settings: key.endpoint).send(history: thread.messages, pending: pending)
+-            if thread.complete(pending.id, reply: reply) { threads[key] = thread }
+-        } catch {
+-            errors[key] = error.localizedDescription
+-        }
+-    }
+-}
+
+apply patch
+patch: completed
+D:\fish-tools\fish-watch\Sources\Watch\WatchChatView.swift
+D:\fish-tools\fish-watch\Sources\Watch\WatchChats.swift
+diff --git a/Sources/Shared/Conversation.swift b/Sources/Shared/Conversation.swift
+index b71a4b95902f589c5eefeef35d4e0e23ccf601e6..89d49c94fe95f8ed69bdaf70eda135e1472dd3ff
+--- a/Sources/Shared/Conversation.swift
++++ b/Sources/Shared/Conversation.swift
+@@ -106,6 +106,11 @@
+     static func save(_ conversations: [Conversation], to defaults: UserDefaults = .standard) {
+         guard let data = try? JSONEncoder().encode(conversations) else { return }
+         defaults.set(data, forKey: key)
++        #if os(iOS)
++        if defaults === UserDefaults.standard {
++            DispatchQueue.main.async { PhoneLink.shared.flushConversations() }
++        }
++        #endif
+     }
+ 
+     static func seedIfNeeded(from defaults: UserDefaults = .standard) -> [Conversation] {
+@@ -121,3 +126,20 @@
+         return seeded
+     }
+ }
++
++struct WatchConversation: Identifiable, Codable, Equatable {
++    let id: UUID
++    let name: String
++    let endpoint: ConvoEndpoint
++    let lastMessage: String?
++    let lastMessageAt: Date?
++
++    init(_ conversation: Conversation) {
++        id = conversation.id
++        name = conversation.name
++        endpoint = conversation.endpoint
++        let last = conversation.pendingMessage ?? conversation.messages.last
++        lastMessage = last?.text
++        lastMessageAt = last?.at
++    }
++}
+diff --git a/Sources/Shared/PhoneLink.swift b/Sources/Shared/PhoneLink.swift
+index a793d68dcf2e47caf81f74ddd974116e19b6d6d1..b22a554465b4ac7d65376c47743de667b7a96a37
+--- a/Sources/Shared/PhoneLink.swift
++++ b/Sources/Shared/PhoneLink.swift
+@@ -2,10 +2,16 @@
+ import Foundation
+ import WatchConnectivity
+ 
+-/// Transfers the selected conversation's settings, not its chat history.
+ final class PhoneLink: NSObject, WCSessionDelegate, ObservableObject {
+     static let shared = PhoneLink()
+-    @Published private(set) var incoming: WatchSelection?
++    #if os(watchOS)
++    private static let conversationsKey = "watch.conversations.v1"
++    @Published private(set) var conversations: [WatchConversation] = {
++        guard let data = UserDefaults.standard.data(forKey: PhoneLink.conversationsKey),
++              let rows = try? JSONDecoder().decode([WatchConversation].self, from: data) else { return [] }
++        return rows
++    }()
++    #endif
+     private var started = false
+ 
+     @MainActor
+@@ -21,18 +27,18 @@
+     @MainActor
+     func publish(_ selection: WatchSelection) {
+         selection.save()
+-        flushSelection()
++        flushConversations()
+     }
+ 
+     @MainActor
+-    private func flushSelection() {
++    func flushConversations() {
+         guard WCSession.isSupported(), WCSession.default.activationState == .activated,
+-              let data = try? JSONEncoder().encode(WatchSelection.load()) else { return }
++              let list = try? JSONEncoder().encode(ConvoStore.load().map { WatchConversation($0) }),
++              let selection = try? JSONEncoder().encode(WatchSelection.load()) else { return }
+         do {
+-            try WCSession.default.updateApplicationContext(["selection": data])
++            try WCSession.default.updateApplicationContext(["conversations": list, "selection": selection])
+         } catch {
+-            // The latest selection remains saved; activation or selecting the chat again retries it.
+-            NSLog("FishWatch could not sync the watch selection.")
++            NSLog("FishWatch could not sync watch conversations.")
+         }
+     }
+ 
+@@ -43,7 +49,7 @@
+     func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
+         guard activationState == .activated else { return }
+         #if os(iOS)
+-        DispatchQueue.main.async { self.flushSelection() }
++        DispatchQueue.main.async { self.flushConversations() }
+         #elseif os(watchOS)
+         apply(session.receivedApplicationContext)
+         #endif
+@@ -57,11 +63,11 @@
+ 
+     #if os(watchOS)
+     private func apply(_ context: [String: Any]) {
+-        guard let data = context["selection"] as? Data,
+-              let value = try? JSONDecoder().decode(WatchSelection.self, from: data) else { return }
++        guard let data = context["conversations"] as? Data,
++              let rows = try? JSONDecoder().decode([WatchConversation].self, from: data) else { return }
+         DispatchQueue.main.async {
+-            value.save()
+-            self.incoming = value
++            UserDefaults.standard.set(data, forKey: Self.conversationsKey)
++            self.conversations = rows
+         }
+     }
+     #endif
+diff --git a/Sources/Watch/WatchChatView.swift b/Sources/Watch/WatchChatView.swift
+index 640a2c18b42aba0832b72ee2459b4b30ea3c03e4..8cd312f351174bccdf5f3afbcb0283beb0788c41
+--- a/Sources/Watch/WatchChatView.swift
++++ b/Sources/Watch/WatchChatView.swift
+@@ -1,113 +1,189 @@
+-import SwiftUI
+-
+-@main
+-struct FishWatchWatchApp: App {
+-    var body: some Scene {
+-        WindowGroup {
+-            NavigationStack { WatchChatView() }
+-        }
+-    }
+-}
+-
+-struct WatchChatView: View {
+-    @State private var savedSelection = WatchSelection.load()
+-    @State private var threads: [WatchSelection.HistoryKey: Conversation] = [:]
+-    @State private var sending: Set<WatchSelection.HistoryKey> = []
+-    @State private var errors: [WatchSelection.HistoryKey: String] = [:]
+-    @State private var drafts: [WatchSelection.HistoryKey: String] = [:]
+-    @ObservedObject private var link = PhoneLink.shared
+-
+-    private var selection: WatchSelection { link.incoming ?? savedSelection }
+-    private var key: WatchSelection.HistoryKey? { selection.historyKey }
+-    private var currentThread: Conversation? { key.flatMap { threads[$0] } }
+-    private var busy: Bool { key.map { sending.contains($0) } ?? false }
+-    private var errorText: String? { key.flatMap { errors[$0] } }
+-
+-    var body: some View {
+-        ScrollViewReader { proxy in
+-            List {
+-                if key == nil {
+-                    Text("请先在 iPhone 上打开已配置接口的对话。").font(.footnote)
+-                }
+-                ForEach(currentThread?.timeline ?? []) { message in
+-                    Text(message.text)
+-                        .font(.footnote)
+-                        .foregroundStyle(message.role == .user ? .blue : .primary)
+-                        .listRowBackground(Color.clear)
+-                        .id(message.id)
+-                }
+-                if busy {
+-                    Text("她正在打字…").font(.footnote).foregroundStyle(.secondary)
+-                }
+-            }
+-            .onChange(of: currentThread?.timeline.last?.id) { _, id in
+-                if let id { proxy.scrollTo(id, anchor: .bottom) }
+-            }
+-        }
+-        .navigationTitle(selection.name.isEmpty ? "鱼信" : selection.name)
+-        .safeAreaInset(edge: .bottom) {
+-            VStack(spacing: 4) {
+-                if let errorText {
+-                    Text(errorText).font(.caption2).foregroundStyle(.red).lineLimit(2)
+-                }
+-                if currentThread?.pendingMessage != nil, !busy {
+-                    Button("重试待确认消息") {
+-                        guard let key else { return }
+-                        Task { await send(for: key, retry: true) }
+-                    }
+-                        .font(.footnote)
+-                }
+-                HStack(spacing: 6) {
+-                    TextField("说点什么", text: draftBinding(for: key))
+-                        .textFieldStyle(.plain)
+-                    Button {
+-                        guard let key else { return }
+-                        Task { await send(for: key) }
+-                    } label: {
+-                        Image(systemName: "paperplane.fill")
+-                    }
+-                    .disabled(key == nil || busy || currentThread?.pendingMessage != nil
+-                              || (key.flatMap { drafts[$0] } ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+-                }
+-            }
+-            .padding(.horizontal, 6)
+-            .padding(.bottom, 4)
+-        }
+-        .onAppear {
+-            savedSelection = WatchSelection.load()
+-            link.start()
+-        }
+-    }
+-
+-    private func draftBinding(for key: WatchSelection.HistoryKey?) -> Binding<String> {
+-        Binding(
+-            get: { key.flatMap { drafts[$0] } ?? "" },
+-            set: { if let key { drafts[key] = $0 } }
+-        )
+-    }
+-
+-    @MainActor
+-    private func send(for key: WatchSelection.HistoryKey, retry: Bool = false) async {
+-        guard key == self.key, !sending.contains(key) else { return }
+-        var thread = threads[key] ?? Conversation(name: selection.name)
+-        let pending: ChatMessage
+-        if retry {
+-            guard let existing = thread.pendingMessage else { return }
+-            pending = existing
+-        } else {
+-            guard let staged = thread.stage(drafts[key] ?? "") else { return }
+-            pending = staged
+-            drafts[key] = nil
+-        }
+-        threads[key] = thread
+-        errors[key] = nil
+-        sending.insert(key)
+-        defer { sending.remove(key) }
+-        do {
+-            let reply = try await ChatClient(settings: key.endpoint).send(history: thread.messages, pending: pending)
+-            if thread.complete(pending.id, reply: reply) { threads[key] = thread }
+-        } catch {
+-            errors[key] = error.localizedDescription
+-        }
+-    }
+-}
++import SwiftUI
++
++@main
++struct FishWatchWatchApp: App {
++    var body: some Scene {
++        WindowGroup { WatchConversationList() }
++    }
++}
++
++@MainActor
++private struct WatchConversationList: View {
++    @ObservedObject private var link = PhoneLink.shared
++    @StateObject private var chats = WatchChats()
++    @State private var path: [UUID] = []
++
++    var body: some View {
++        NavigationStack(path: $path) {
++            List {
++                if link.conversations.isEmpty {
++                    Text("先在 iPhone 上新建对话")
++                        .font(.footnote)
++                        .foregroundStyle(.secondary)
++                }
++                ForEach(link.conversations) { conversation in
++                    NavigationLink(value: conversation.id) {
++                        WatchConversationRow(
++                            conversation: conversation,
++                            localMessage: chats.threads[conversation.id]?.timeline.last
++                        )
++                    }
++                }
++            }
++            .navigationTitle("鱼信")
++            .navigationDestination(for: UUID.self) { id in
++                if let conversation = link.conversations.first(where: { $0.id == id }) {
++                    WatchChatView(conversation: conversation, chats: chats)
++                }
++            }
++            .onAppear { link.start() }
++            .onChange(of: link.conversations.map(\.id)) { _, ids in
++                path.removeAll { !ids.contains($0) }
++            }
++        }
++    }
++}
++
++private struct WatchConversationRow: View {
++    let conversation: WatchConversation
++    let localMessage: ChatMessage?
++
++    private static let clockFormatter: DateFormatter = {
++        let formatter = DateFormatter()
++        formatter.locale = Locale(identifier: "en_US_POSIX")
++        formatter.dateFormat = "HH:mm"
++        return formatter
++    }()
++
++    private var latestLocalMessage: ChatMessage? {
++        guard let localMessage else { return nil }
++        guard let phoneDate = conversation.lastMessageAt else { return localMessage }
++        return localMessage.at >= phoneDate ? localMessage : nil
++    }
++
++    var body: some View {
++        HStack(spacing: 7) {
++            Text(conversation.name.prefix(1).isEmpty ? "鱼" : String(conversation.name.prefix(1)))
++                .font(.footnote.weight(.semibold))
++                .foregroundStyle(.white)
++                .frame(width: 28, height: 28)
++                .background(
++                    LinearGradient(colors: [.indigo, .blue], startPoint: .topLeading, endPoint: .bottomTrailing),
++                    in: Circle()
++                )
++                .accessibilityHidden(true)
++            VStack(alignment: .leading, spacing: 2) {
++                HStack(spacing: 4) {
++                    Text(conversation.name)
++                        .font(.footnote.weight(.semibold))
++                        .lineLimit(1)
++                        .frame(maxWidth: .infinity, alignment: .leading)
++                    if let date = latestLocalMessage?.at ?? conversation.lastMessageAt {
++                        Text(Self.clockFormatter.string(from: date))
++                            .font(.caption2.monospacedDigit())
++                            .foregroundStyle(.secondary)
++                            .fixedSize()
++                    }
++                }
++                Text((latestLocalMessage?.text ?? conversation.lastMessage ?? "还没聊过")
++                    .components(separatedBy: .newlines).joined(separator: " "))
++                    .font(.caption2)
++                    .foregroundStyle(.secondary)
++                    .lineLimit(1)
++            }
++        }
++        .accessibilityElement(children: .combine)
++    }
++}
++
++@MainActor
++private struct WatchChatView: View {
++    let conversation: WatchConversation
++    @ObservedObject var chats: WatchChats
++
++    private var id: UUID { conversation.id }
++    private var thread: Conversation? { chats.threads[id] }
++    private var busy: Bool { chats.sending.contains(id) }
++    private var ready: Bool { conversation.endpoint.requestSettings.isReady }
++    private var draft: Binding<String> {
++        Binding(get: { chats.drafts[id] ?? "" }, set: { chats.drafts[id] = $0 })
++    }
++
++    var body: some View {
++        ScrollViewReader { proxy in
++            ScrollView {
++                LazyVStack(spacing: 6) {
++                    ForEach(thread?.timeline ?? []) { message in
++                        bubble(message)
++                    }
++                    Color.clear.frame(height: 1).id("bottom")
++                }
++                .padding(.horizontal, 4)
++                .padding(.vertical, 3)
++            }
++            .onAppear {
++                chats.load(conversation)
++                proxy.scrollTo("bottom", anchor: .bottom)
++            }
++            .onChange(of: thread?.timeline.last?.id) { _, _ in
++                proxy.scrollTo("bottom", anchor: .bottom)
++            }
++        }
++        .navigationTitle(conversation.name)
++        .safeAreaInset(edge: .bottom, spacing: 0) {
++            composer
++        }
++    }
++
++    private func bubble(_ message: ChatMessage) -> some View {
++        let own = message.role == .user
++        return HStack(spacing: 0) {
++            if own { Spacer(minLength: 20) }
++            Text(message.text)
++                .font(.system(size: 13))
++                .foregroundStyle(own ? Color.white : Color.primary)
++                .fixedSize(horizontal: false, vertical: true)
++                .padding(.horizontal, 8)
++                .padding(.vertical, 5)
++                .background(own ? Color.blue : Color.gray.opacity(0.3), in: RoundedRectangle(cornerRadius: 10))
++            if !own { Spacer(minLength: 20) }
++        }
++        .frame(maxWidth: .infinity)
++    }
++
++    private var composer: some View {
++        VStack(spacing: 4) {
++            if busy {
++                Text("正在发送…").font(.caption2).foregroundStyle(.secondary)
++            } else if !ready {
++                Text("请在 iPhone 上配置接口").font(.caption2).foregroundStyle(.secondary)
++            } else if thread?.pendingMessage != nil {
++                VStack(spacing: 2) {
++                    Text(chats.errors[id] ?? "消息待确认")
++                        .font(.caption2)
++                        .foregroundStyle(.red)
++                        .lineLimit(2)
++                    Button("重试") { Task { await chats.send(conversation, retry: true) } }
++                        .font(.caption2)
++                }
++            }
++            HStack(spacing: 4) {
++                TextField("说点什么", text: draft)
++                    .font(.footnote)
++                    .disabled(!ready)
++                Button {
++                    Task { await chats.send(conversation) }
++                } label: {
++                    Image(systemName: "paperplane.fill")
++                        .font(.footnote)
++                }
++                .accessibilityLabel("发送")
++                .disabled(!ready || busy || thread?.pendingMessage != nil
++                          || draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
++            }
++        }
++        .padding(.horizontal, 4)
++        .padding(.vertical, 3)
++        .background(.regularMaterial)
++    }
++}
+diff --git a/Sources/Watch/WatchChats.swift b/Sources/Watch/WatchChats.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c4e032abf35678a7b4272c289f8302f4a269981
+--- /dev/null
++++ b/Sources/Watch/WatchChats.swift
+@@ -0,0 +1,63 @@
++import Combine
++import Foundation
++
++@MainActor
++final class WatchChats: ObservableObject {
++    @Published private(set) var threads: [UUID: Conversation] = [:]
++    @Published private(set) var sending: Set<UUID> = []
++    @Published private(set) var errors: [UUID: String] = [:]
++    @Published var drafts: [UUID: String] = [:]
++
++    func load(_ conversation: WatchConversation) {
++        guard threads[conversation.id] == nil else { return }
++        if let data = UserDefaults.standard.data(forKey: storageKey(for: conversation.id)),
++           let cached = try? JSONDecoder().decode(Conversation.self, from: data),
++           cached.id == conversation.id {
++            threads[conversation.id] = cached
++        } else {
++            var thread = Conversation(name: conversation.name)
++            thread.id = conversation.id
++            threads[conversation.id] = thread
++        }
++    }
++
++    func send(_ conversation: WatchConversation, retry: Bool = false) async {
++        let id = conversation.id
++        let settings = conversation.endpoint.requestSettings
++        guard settings.isReady, !sending.contains(id) else { return }
++        load(conversation)
++        guard var thread = threads[id] else { return }
++
++        let pending: ChatMessage
++        if retry {
++            guard let existing = thread.pendingMessage else { return }
++            pending = existing
++        } else {
++            guard let staged = thread.stage(drafts[id] ?? "") else { return }
++            pending = staged
++            drafts[id] = nil
++        }
++        save(thread)
++        errors[id] = nil
++        sending.insert(id)
++        defer { sending.remove(id) }
++
++        do {
++            let reply = try await ChatClient(settings: settings).send(history: thread.messages, pending: pending)
++            if thread.complete(pending.id, reply: reply) { save(thread) }
++        } catch {
++            errors[id] = error.localizedDescription
++        }
++    }
++
++    private func save(_ thread: Conversation) {
++        threads[thread.id] = thread
++        if let data = try? JSONEncoder().encode(thread) {
++            UserDefaults.standard.set(data, forKey: storageKey(for: thread.id))
++        }
++    }
++
++    private func storageKey(for id: UUID) -> String {
++        "watch.history.v1.\(id.uuidString)"
++    }
++}
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "git diff --check; git diff --stat; git status --short; python -m pip list --format=freeze | Select-String 'tree.sitter|swift'; Get-Content tests/smoke.sh; Get-ChildItem 'C:/Program Files','C:/Users/DFY/AppData/Local/Programs','D:/AB-Shared' -Directory | Where-Object Name -Match 'Swift|LLVM|Xcode' | Select-Object -ExpandProperty FullName; rg -n 'sessions/|GET /messages|func |@available' Sources gateway/README.md" in D:\fish-tools\fish-watch
+ succeeded in 1575ms:
+warning: in the working copy of 'Sources/Watch/WatchChatView.swift', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'Sources/Watch/WatchChatView.swift', LF will be replaced by CRLF the next time Git touches it
+ Sources/Shared/Conversation.swift |  22 ++++
+ Sources/Shared/PhoneLink.swift    |  32 ++---
+ Sources/Watch/WatchChatView.swift | 238 +++++++++++++++++++++++++-------------
+ 3 files changed, 198 insertions(+), 94 deletions(-)
+ M Sources/Shared/Conversation.swift
+ M Sources/Shared/PhoneLink.swift
+ M Sources/Watch/WatchChatView.swift
+?? SPEC-watch-ui.md
+?? Sources/Watch/WatchChats.swift
+?? watchui-last.md
+?? watchui-run.log
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+swiftc Sources/Shared/Models.swift Sources/Shared/Conversation.swift Sources/Shared/ChatClient.swift \
+    tests/ChatFlowSmoke.swift -o "$tmp/fishwatch-smoke"
+"$tmp/fishwatch-smoke"
+Sources\Watch\WatchChatView.swift:138:    private func bubble(_ message: ChatMessage) -> some View {
+Sources\Watch\WatchChats.swift:11:    func load(_ conversation: WatchConversation) {
+Sources\Watch\WatchChats.swift:24:    func send(_ conversation: WatchConversation, retry: Bool = false) async {
+Sources\Watch\WatchChats.swift:53:    private func save(_ thread: Conversation) {
+Sources\Watch\WatchChats.swift:60:    private func storageKey(for id: UUID) -> String {
+Sources\iOS\ContentView.swift:59:    private func binding(for snapshot: Conversation) -> Binding<Conversation> {
+Sources\iOS\ContentView.swift:71:    private func save() { ConvoStore.save(conversations) }
+Sources\iOS\ContentView.swift:157:    private func bubble(_ message: ChatMessage) -> some View {
+Sources\iOS\ContentView.swift:170:    private func publishToWatch() {
+Sources\iOS\ContentView.swift:175:    private func send(retry: Bool = false) async {
+Sources\Shared\PhoneLink.swift:18:    func start() {
+Sources\Shared\PhoneLink.swift:28:    func publish(_ selection: WatchSelection) {
+Sources\Shared\PhoneLink.swift:34:    func flushConversations() {
+Sources\Shared\PhoneLink.swift:45:    func sessionDidBecomeInactive(_ session: WCSession) {}
+Sources\Shared\PhoneLink.swift:46:    func sessionDidDeactivate(_ session: WCSession) { session.activate() }
+Sources\Shared\PhoneLink.swift:49:    func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
+Sources\Shared\PhoneLink.swift:58:    func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
+Sources\Shared\PhoneLink.swift:65:    private func apply(_ context: [String: Any]) {
+Sources\Shared\Models.swift:27:    static func load(from defaults: UserDefaults) -> EndpointSettings {
+Sources\Shared\Models.swift:35:    func save(to defaults: UserDefaults) {
+Sources\Shared\MessageStore.swift:5:    static func key(for model: String) -> String { "chat.history.\(model)" }
+Sources\Shared\MessageStore.swift:7:    static func load(model: String, from defaults: UserDefaults = .standard) -> [ChatMessage] {
+Sources\Shared\MessageStore.swift:13:    static func save(_ messages: [ChatMessage], model: String, to defaults: UserDefaults = .standard) {
+Sources\Shared\Conversation.swift:29:    mutating func stage(_ text: String) -> ChatMessage? {
+Sources\Shared\Conversation.swift:38:    mutating func complete(_ userMessageID: UUID, reply: String) -> Bool {
+Sources\Shared\Conversation.swift:86:    static func load(from defaults: UserDefaults = .standard) -> WatchSelection {
+Sources\Shared\Conversation.swift:92:    func save(to defaults: UserDefaults = .standard) {
+Sources\Shared\Conversation.swift:100:    static func load(from defaults: UserDefaults = .standard) -> [Conversation] {
+Sources\Shared\Conversation.swift:106:    static func save(_ conversations: [Conversation], to defaults: UserDefaults = .standard) {
+Sources\Shared\Conversation.swift:116:    static func seedIfNeeded(from defaults: UserDefaults = .standard) -> [Conversation] {
+Sources\Shared\ChatClient.swift:14:    func makeRequest(history: [ChatMessage], pending: ChatMessage) throws -> URLRequest {
+Sources\Shared\ChatClient.swift:43:    func send(history: [ChatMessage], pending: ChatMessage) async throws -> String {
+
+apply patch
+patch: completed
+D:\fish-tools\fish-watch\Sources\Watch\WatchChatView.swift
+diff --git a/Sources/Shared/Conversation.swift b/Sources/Shared/Conversation.swift
+index b71a4b95902f589c5eefeef35d4e0e23ccf601e6..89d49c94fe95f8ed69bdaf70eda135e1472dd3ff
+--- a/Sources/Shared/Conversation.swift
++++ b/Sources/Shared/Conversation.swift
+@@ -106,6 +106,11 @@
+     static func save(_ conversations: [Conversation], to defaults: UserDefaults = .standard) {
+         guard let data = try? JSONEncoder().encode(conversations) else { return }
+         defaults.set(data, forKey: key)
++        #if os(iOS)
++        if defaults === UserDefaults.standard {
++            DispatchQueue.main.async { PhoneLink.shared.flushConversations() }
++        }
++        #endif
+     }
+ 
+     static func seedIfNeeded(from defaults: UserDefaults = .standard) -> [Conversation] {
+@@ -121,3 +126,20 @@
+         return seeded
+     }
+ }
++
++struct WatchConversation: Identifiable, Codable, Equatable {
++    let id: UUID
++    let name: String
++    let endpoint: ConvoEndpoint
++    let lastMessage: String?
++    let lastMessageAt: Date?
++
++    init(_ conversation: Conversation) {
++        id = conversation.id
++        name = conversation.name
++        endpoint = conversation.endpoint
++        let last = conversation.pendingMessage ?? conversation.messages.last
++        lastMessage = last?.text
++        lastMessageAt = last?.at
++    }
++}
+diff --git a/Sources/Shared/PhoneLink.swift b/Sources/Shared/PhoneLink.swift
+index a793d68dcf2e47caf81f74ddd974116e19b6d6d1..b22a554465b4ac7d65376c47743de667b7a96a37
+--- a/Sources/Shared/PhoneLink.swift
++++ b/Sources/Shared/PhoneLink.swift
+@@ -2,10 +2,16 @@
+ import Foundation
+ import WatchConnectivity
+ 
+-/// Transfers the selected conversation's settings, not its chat history.
+ final class PhoneLink: NSObject, WCSessionDelegate, ObservableObject {
+     static let shared = PhoneLink()
+-    @Published private(set) var incoming: WatchSelection?
++    #if os(watchOS)
++    private static let conversationsKey = "watch.conversations.v1"
++    @Published private(set) var conversations: [WatchConversation] = {
++        guard let data = UserDefaults.standard.data(forKey: PhoneLink.conversationsKey),
++              let rows = try? JSONDecoder().decode([WatchConversation].self, from: data) else { return [] }
++        return rows
++    }()
++    #endif
+     private var started = false
+ 
+     @MainActor
+@@ -21,18 +27,18 @@
+     @MainActor
+     func publish(_ selection: WatchSelection) {
+         selection.save()
+-        flushSelection()
++        flushConversations()
+     }
+ 
+     @MainActor
+-    private func flushSelection() {
++    func flushConversations() {
+         guard WCSession.isSupported(), WCSession.default.activationState == .activated,
+-              let data = try? JSONEncoder().encode(WatchSelection.load()) else { return }
++              let list = try? JSONEncoder().encode(ConvoStore.load().map { WatchConversation($0) }),
++              let selection = try? JSONEncoder().encode(WatchSelection.load()) else { return }
+         do {
+-            try WCSession.default.updateApplicationContext(["selection": data])
++            try WCSession.default.updateApplicationContext(["conversations": list, "selection": selection])
+         } catch {
+-            // The latest selection remains saved; activation or selecting the chat again retries it.
+-            NSLog("FishWatch could not sync the watch selection.")
++            NSLog("FishWatch could not sync watch conversations.")
+         }
+     }
+ 
+@@ -43,7 +49,7 @@
+     func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
+         guard activationState == .activated else { return }
+         #if os(iOS)
+-        DispatchQueue.main.async { self.flushSelection() }
++        DispatchQueue.main.async { self.flushConversations() }
+         #elseif os(watchOS)
+         apply(session.receivedApplicationContext)
+         #endif
+@@ -57,11 +63,11 @@
+ 
+     #if os(watchOS)
+     private func apply(_ context: [String: Any]) {
+-        guard let data = context["selection"] as? Data,
+-              let value = try? JSONDecoder().decode(WatchSelection.self, from: data) else { return }
++        guard let data = context["conversations"] as? Data,
++              let rows = try? JSONDecoder().decode([WatchConversation].self, from: data) else { return }
+         DispatchQueue.main.async {
+-            value.save()
+-            self.incoming = value
++            UserDefaults.standard.set(data, forKey: Self.conversationsKey)
++            self.conversations = rows
+         }
+     }
+     #endif
+diff --git a/Sources/Watch/WatchChatView.swift b/Sources/Watch/WatchChatView.swift
+index 640a2c18b42aba0832b72ee2459b4b30ea3c03e4..d3c9c7c53236c82a5e794df362094de9a81c7cfd
+--- a/Sources/Watch/WatchChatView.swift
++++ b/Sources/Watch/WatchChatView.swift
+@@ -1,113 +1,193 @@
+-import SwiftUI
+-
+-@main
+-struct FishWatchWatchApp: App {
+-    var body: some Scene {
+-        WindowGroup {
+-            NavigationStack { WatchChatView() }
+-        }
+-    }
+-}
+-
+-struct WatchChatView: View {
+-    @State private var savedSelection = WatchSelection.load()
+-    @State private var threads: [WatchSelection.HistoryKey: Conversation] = [:]
+-    @State private var sending: Set<WatchSelection.HistoryKey> = []
+-    @State private var errors: [WatchSelection.HistoryKey: String] = [:]
+-    @State private var drafts: [WatchSelection.HistoryKey: String] = [:]
+-    @ObservedObject private var link = PhoneLink.shared
+-
+-    private var selection: WatchSelection { link.incoming ?? savedSelection }
+-    private var key: WatchSelection.HistoryKey? { selection.historyKey }
+-    private var currentThread: Conversation? { key.flatMap { threads[$0] } }
+-    private var busy: Bool { key.map { sending.contains($0) } ?? false }
+-    private var errorText: String? { key.flatMap { errors[$0] } }
+-
+-    var body: some View {
+-        ScrollViewReader { proxy in
+-            List {
+-                if key == nil {
+-                    Text("请先在 iPhone 上打开已配置接口的对话。").font(.footnote)
+-                }
+-                ForEach(currentThread?.timeline ?? []) { message in
+-                    Text(message.text)
+-                        .font(.footnote)
+-                        .foregroundStyle(message.role == .user ? .blue : .primary)
+-                        .listRowBackground(Color.clear)
+-                        .id(message.id)
+-                }
+-                if busy {
+-                    Text("她正在打字…").font(.footnote).foregroundStyle(.secondary)
+-                }
+-            }
+-            .onChange(of: currentThread?.timeline.last?.id) { _, id in
+-                if let id { proxy.scrollTo(id, anchor: .bottom) }
+-            }
+-        }
+-        .navigationTitle(selection.name.isEmpty ? "鱼信" : selection.name)
+-        .safeAreaInset(edge: .bottom) {
+-            VStack(spacing: 4) {
+-                if let errorText {
+-                    Text(errorText).font(.caption2).foregroundStyle(.red).lineLimit(2)
+-                }
+-                if currentThread?.pendingMessage != nil, !busy {
+-                    Button("重试待确认消息") {
+-                        guard let key else { return }
+-                        Task { await send(for: key, retry: true) }
+-                    }
+-                        .font(.footnote)
+-                }
+-                HStack(spacing: 6) {
+-                    TextField("说点什么", text: draftBinding(for: key))
+-                        .textFieldStyle(.plain)
+-                    Button {
+-                        guard let key else { return }
+-                        Task { await send(for: key) }
+-                    } label: {
+-                        Image(systemName: "paperplane.fill")
+-                    }
+-                    .disabled(key == nil || busy || currentThread?.pendingMessage != nil
+-                              || (key.flatMap { drafts[$0] } ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+-                }
+-            }
+-            .padding(.horizontal, 6)
+-            .padding(.bottom, 4)
+-        }
+-        .onAppear {
+-            savedSelection = WatchSelection.load()
+-            link.start()
+-        }
+-    }
+-
+-    private func draftBinding(for key: WatchSelection.HistoryKey?) -> Binding<String> {
+-        Binding(
+-            get: { key.flatMap { drafts[$0] } ?? "" },
+-            set: { if let key { drafts[key] = $0 } }
+-        )
+-    }
+-
+-    @MainActor
+-    private func send(for key: WatchSelection.HistoryKey, retry: Bool = false) async {
+-        guard key == self.key, !sending.contains(key) else { return }
+-        var thread = threads[key] ?? Conversation(name: selection.name)
+-        let pending: ChatMessage
+-        if retry {
+-            guard let existing = thread.pendingMessage else { return }
+-            pending = existing
+-        } else {
+-            guard let staged = thread.stage(drafts[key] ?? "") else { return }
+-            pending = staged
+-            drafts[key] = nil
+-        }
+-        threads[key] = thread
+-        errors[key] = nil
+-        sending.insert(key)
+-        defer { sending.remove(key) }
+-        do {
+-            let reply = try await ChatClient(settings: key.endpoint).send(history: thread.messages, pending: pending)
+-            if thread.complete(pending.id, reply: reply) { threads[key] = thread }
+-        } catch {
+-            errors[key] = error.localizedDescription
+-        }
+-    }
+-}
++import SwiftUI
++
++@main
++struct FishWatchWatchApp: App {
++    var body: some Scene {
++        WindowGroup { WatchConversationList() }
++    }
++}
++
++@MainActor
++private struct WatchConversationList: View {
++    @ObservedObject private var link = PhoneLink.shared
++    @StateObject private var chats = WatchChats()
++    @State private var path: [UUID] = []
++
++    var body: some View {
++        NavigationStack(path: $path) {
++            List {
++                if link.conversations.isEmpty {
++                    Text("先在 iPhone 上新建对话")
++                        .font(.footnote)
++                        .foregroundStyle(.secondary)
++                }
++                ForEach(link.conversations) { conversation in
++                    NavigationLink(value: conversation.id) {
++                        WatchConversationRow(
++                            conversation: conversation,
++                            localMessage: chats.threads[conversation.id]?.timeline.last
++                        )
++                    }
++                }
++            }
++            .navigationTitle("鱼信")
++            .navigationDestination(for: UUID.self) { id in
++                if let conversation = link.conversations.first(where: { $0.id == id }) {
++                    WatchChatView(conversation: conversation, chats: chats)
++                }
++            }
++            .onAppear { link.start() }
++            .onChange(of: link.conversations, initial: true) { _, conversations in
++                let ids = Set(conversations.map(\.id))
++                path.removeAll { !ids.contains($0) }
++                for conversation in conversations {
++                    chats.load(conversation)
++                }
++            }
++        }
++    }
++}
++
++private struct WatchConversationRow: View {
++    let conversation: WatchConversation
++    let localMessage: ChatMessage?
++
++    private static let clockFormatter: DateFormatter = {
++        let formatter = DateFormatter()
++        formatter.locale = Locale(identifier: "en_US_POSIX")
++        formatter.dateFormat = "HH:mm"
++        return formatter
++    }()
++
++    private var latestLocalMessage: ChatMessage? {
++        guard let localMessage else { return nil }
++        guard let phoneDate = conversation.lastMessageAt else { return localMessage }
++        return localMessage.at >= phoneDate ? localMessage : nil
++    }
++
++    var body: some View {
++        HStack(spacing: 7) {
++            Text(conversation.name.first.map { String($0) } ?? "鱼")
++                .font(.footnote.weight(.semibold))
++                .foregroundStyle(.white)
++                .frame(width: 28, height: 28)
++                .background(
++                    LinearGradient(colors: [.indigo, .blue], startPoint: .topLeading, endPoint: .bottomTrailing),
++                    in: Circle()
++                )
++                .accessibilityHidden(true)
++            VStack(alignment: .leading, spacing: 2) {
++                HStack(spacing: 4) {
++                    Text(conversation.name)
++                        .font(.footnote.weight(.semibold))
++                        .lineLimit(1)
++                        .frame(maxWidth: .infinity, alignment: .leading)
++                    if let date = latestLocalMessage?.at ?? conversation.lastMessageAt {
++                        Text(Self.clockFormatter.string(from: date))
++                            .font(.caption2.monospacedDigit())
++                            .foregroundStyle(.secondary)
++                            .fixedSize()
++                    }
++                }
++                Text((latestLocalMessage?.text ?? conversation.lastMessage ?? "还没聊过")
++                    .components(separatedBy: .newlines).joined(separator: " "))
++                    .font(.caption2)
++                    .foregroundStyle(.secondary)
++                    .lineLimit(1)
++            }
++        }
++        .accessibilityElement(children: .combine)
++    }
++}
++
++@MainActor
++private struct WatchChatView: View {
++    let conversation: WatchConversation
++    @ObservedObject var chats: WatchChats
++
++    private var id: UUID { conversation.id }
++    private var thread: Conversation? { chats.threads[id] }
++    private var busy: Bool { chats.sending.contains(id) }
++    private var ready: Bool { conversation.endpoint.requestSettings.isReady }
++    private var draft: Binding<String> {
++        Binding(get: { chats.drafts[id] ?? "" }, set: { chats.drafts[id] = $0 })
++    }
++
++    var body: some View {
++        ScrollViewReader { proxy in
++            ScrollView {
++                LazyVStack(spacing: 6) {
++                    ForEach(thread?.timeline ?? []) { message in
++                        bubble(message)
++                    }
++                    Color.clear.frame(height: 1).id("bottom")
++                }
++                .padding(.horizontal, 4)
++                .padding(.vertical, 3)
++            }
++            .onAppear {
++                chats.load(conversation)
++                proxy.scrollTo("bottom", anchor: .bottom)
++            }
++            .onChange(of: thread?.timeline.last?.id) { _, _ in
++                proxy.scrollTo("bottom", anchor: .bottom)
++            }
++        }
++        .navigationTitle(conversation.name)
++        .safeAreaInset(edge: .bottom, spacing: 0) {
++            composer
++        }
++    }
++
++    private func bubble(_ message: ChatMessage) -> some View {
++        let own = message.role == .user
++        return HStack(spacing: 0) {
++            if own { Spacer(minLength: 20) }
++            Text(message.text)
++                .font(.system(size: 13))
++                .foregroundStyle(own ? Color.white : Color.primary)
++                .fixedSize(horizontal: false, vertical: true)
++                .padding(.horizontal, 8)
++                .padding(.vertical, 5)
++                .background(own ? Color.blue : Color.gray.opacity(0.3), in: RoundedRectangle(cornerRadius: 10))
++            if !own { Spacer(minLength: 20) }
++        }
++        .frame(maxWidth: .infinity)
++    }
++
++    private var composer: some View {
++        VStack(spacing: 4) {
++            if busy {
++                Text("正在发送…").font(.caption2).foregroundStyle(.secondary)
++            } else if !ready {
++                Text("请在 iPhone 上配置接口").font(.caption2).foregroundStyle(.secondary)
++            } else if thread?.pendingMessage != nil {
++                VStack(spacing: 2) {
++                    Text(chats.errors[id] ?? "消息待确认")
++                        .font(.caption2)
++                        .foregroundStyle(.red)
++                        .lineLimit(2)
++                    Button("重试") { Task { await chats.send(conversation, retry: true) } }
++                        .font(.caption2)
++                }
++            }
++            HStack(spacing: 4) {
++                TextField("说点什么", text: draft)
++                    .font(.footnote)
++                    .disabled(!ready)
++                Button {
++                    Task { await chats.send(conversation) }
++                } label: {
++                    Image(systemName: "paperplane.fill")
++                        .font(.footnote)
++                }
++                .accessibilityLabel("发送")
++                .disabled(!ready || busy || thread?.pendingMessage != nil
++                          || draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
++            }
++        }
++        .padding(.horizontal, 4)
++        .padding(.vertical, 3)
++        .background(.regularMaterial)
++    }
++}
+diff --git a/Sources/Watch/WatchChats.swift b/Sources/Watch/WatchChats.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c4e032abf35678a7b4272c289f8302f4a269981
+--- /dev/null
++++ b/Sources/Watch/WatchChats.swift
+@@ -0,0 +1,63 @@
++import Combine
++import Foundation
++
++@MainActor
++final class WatchChats: ObservableObject {
++    @Published private(set) var threads: [UUID: Conversation] = [:]
++    @Published private(set) var sending: Set<UUID> = []
++    @Published private(set) var errors: [UUID: String] = [:]
++    @Published var drafts: [UUID: String] = [:]
++
++    func load(_ conversation: WatchConversation) {
++        guard threads[conversation.id] == nil else { return }
++        if let data = UserDefaults.standard.data(forKey: storageKey(for: conversation.id)),
++           let cached = try? JSONDecoder().decode(Conversation.self, from: data),
++           cached.id == conversation.id {
++            threads[conversation.id] = cached
++        } else {
++            var thread = Conversation(name: conversation.name)
++            thread.id = conversation.id
++            threads[conversation.id] = thread
++        }
++    }
++
++    func send(_ conversation: WatchConversation, retry: Bool = false) async {
++        let id = conversation.id
++        let settings = conversation.endpoint.requestSettings
++        guard settings.isReady, !sending.contains(id) else { return }
++        load(conversation)
++        guard var thread = threads[id] else { return }
++
++        let pending: ChatMessage
++        if retry {
++            guard let existing = thread.pendingMessage else { return }
++            pending = existing
++        } else {
++            guard let staged = thread.stage(drafts[id] ?? "") else { return }
++            pending = staged
++            drafts[id] = nil
++        }
++        save(thread)
++        errors[id] = nil
++        sending.insert(id)
++        defer { sending.remove(id) }
++
++        do {
++            let reply = try await ChatClient(settings: settings).send(history: thread.messages, pending: pending)
++            if thread.complete(pending.id, reply: reply) { save(thread) }
++        } catch {
++            errors[id] = error.localizedDescription
++        }
++    }
++
++    private func save(_ thread: Conversation) {
++        threads[thread.id] = thread
++        if let data = try? JSONEncoder().encode(thread) {
++            UserDefaults.standard.set(data, forKey: storageKey(for: thread.id))
++        }
++    }
++
++    private func storageKey(for id: UUID) -> String {
++        "watch.history.v1.\(id.uuidString)"
++    }
++}
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'git diff --check; git diff -- Sources/Shared; Get-Content -Encoding UTF8 Sources/Watch/WatchChatView.swift,Sources/Watch/WatchChats.swift; git diff --exit-code -- Sources/iOS project.yml; where.exe swiftc; where.exe xcodebuild' in D:\fish-tools\fish-watch
+ exited 1 in 272ms:
+warning: in the working copy of 'Sources/Watch/WatchChatView.swift', LF will be replaced by CRLF the next time Git touches it
+diff --git a/Sources/Shared/Conversation.swift b/Sources/Shared/Conversation.swift
+index 724814b..9798b50 100644
+--- a/Sources/Shared/Conversation.swift
++++ b/Sources/Shared/Conversation.swift
+@@ -106,6 +106,11 @@ enum ConvoStore {
+     static func save(_ conversations: [Conversation], to defaults: UserDefaults = .standard) {
+         guard let data = try? JSONEncoder().encode(conversations) else { return }
+         defaults.set(data, forKey: key)
++        #if os(iOS)
++        if defaults === UserDefaults.standard {
++            DispatchQueue.main.async { PhoneLink.shared.flushConversations() }
++        }
++        #endif
+     }
+ 
+     static func seedIfNeeded(from defaults: UserDefaults = .standard) -> [Conversation] {
+@@ -121,3 +126,20 @@ enum ConvoStore {
+         return seeded
+     }
+ }
++
++struct WatchConversation: Identifiable, Codable, Equatable {
++    let id: UUID
++    let name: String
++    let endpoint: ConvoEndpoint
++    let lastMessage: String?
++    let lastMessageAt: Date?
++
++    init(_ conversation: Conversation) {
++        id = conversation.id
++        name = conversation.name
++        endpoint = conversation.endpoint
++        let last = conversation.pendingMessage ?? conversation.messages.last
++        lastMessage = last?.text
++        lastMessageAt = last?.at
++    }
++}
+diff --git a/Sources/Shared/PhoneLink.swift b/Sources/Shared/PhoneLink.swift
+index aafe3c1..12a42b7 100644
+--- a/Sources/Shared/PhoneLink.swift
++++ b/Sources/Shared/PhoneLink.swift
+@@ -2,10 +2,16 @@ import Combine
+ import Foundation
+ import WatchConnectivity
+ 
+-/// Transfers the selected conversation's settings, not its chat history.
+ final class PhoneLink: NSObject, WCSessionDelegate, ObservableObject {
+     static let shared = PhoneLink()
+-    @Published private(set) var incoming: WatchSelection?
++    #if os(watchOS)
++    private static let conversationsKey = "watch.conversations.v1"
++    @Published private(set) var conversations: [WatchConversation] = {
++        guard let data = UserDefaults.standard.data(forKey: PhoneLink.conversationsKey),
++              let rows = try? JSONDecoder().decode([WatchConversation].self, from: data) else { return [] }
++        return rows
++    }()
++    #endif
+     private var started = false
+ 
+     @MainActor
+@@ -21,18 +27,18 @@ final class PhoneLink: NSObject, WCSessionDelegate, ObservableObject {
+     @MainActor
+     func publish(_ selection: WatchSelection) {
+         selection.save()
+-        flushSelection()
++        flushConversations()
+     }
+ 
+     @MainActor
+-    private func flushSelection() {
++    func flushConversations() {
+         guard WCSession.isSupported(), WCSession.default.activationState == .activated,
+-              let data = try? JSONEncoder().encode(WatchSelection.load()) else { return }
++              let list = try? JSONEncoder().encode(ConvoStore.load().map { WatchConversation($0) }),
++              let selection = try? JSONEncoder().encode(WatchSelection.load()) else { return }
+         do {
+-            try WCSession.default.updateApplicationContext(["selection": data])
++            try WCSession.default.updateApplicationContext(["conversations": list, "selection": selection])
+         } catch {
+-            // The latest selection remains saved; activation or selecting the chat again retries it.
+-            NSLog("FishWatch could not sync the watch selection.")
++            NSLog("FishWatch could not sync watch conversations.")
+         }
+     }
+ 
+@@ -43,7 +49,7 @@ final class PhoneLink: NSObject, WCSessionDelegate, ObservableObject {
+     func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
+         guard activationState == .activated else { return }
+         #if os(iOS)
+-        DispatchQueue.main.async { self.flushSelection() }
++        DispatchQueue.main.async { self.flushConversations() }
+         #elseif os(watchOS)
+         apply(session.receivedApplicationContext)
+         #endif
+@@ -57,11 +63,11 @@ final class PhoneLink: NSObject, WCSessionDelegate, ObservableObject {
+ 
+     #if os(watchOS)
+     private func apply(_ context: [String: Any]) {
+-        guard let data = context["selection"] as? Data,
+-              let value = try? JSONDecoder().decode(WatchSelection.self, from: data) else { return }
++        guard let data = context["conversations"] as? Data,
++              let rows = try? JSONDecoder().decode([WatchConversation].self, from: data) else { return }
+         DispatchQueue.main.async {
+-            value.save()
+-            self.incoming = value
++            UserDefaults.standard.set(data, forKey: Self.conversationsKey)
++            self.conversations = rows
+         }
+     }
+     #endif
+import SwiftUI
+
+@main
+struct FishWatchWatchApp: App {
+    var body: some Scene {
+        WindowGroup { WatchConversationList() }
+    }
+}
+
+@MainActor
+private struct WatchConversationList: View {
+    @ObservedObject private var link = PhoneLink.shared
+    @StateObject private var chats = WatchChats()
+    @State private var path: [UUID] = []
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            List {
+                if link.conversations.isEmpty {
+                    Text("先在 iPhone 上新建对话")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(link.conversations) { conversation in
+                    NavigationLink(value: conversation.id) {
+                        WatchConversationRow(
+                            conversation: conversation,
+                            localMessage: chats.threads[conversation.id]?.timeline.last
+                        )
+                    }
+                }
+            }
+            .navigationTitle("鱼信")
+            .navigationDestination(for: UUID.self) { id in
+                if let conversation = link.conversations.first(where: { $0.id == id }) {
+                    WatchChatView(conversation: conversation, chats: chats)
+                }
+            }
+            .onAppear { link.start() }
+            .onChange(of: link.conversations, initial: true) { _, conversations in
+                let ids = Set(conversations.map(\.id))
+                path.removeAll { !ids.contains($0) }
+                for conversation in conversations {
+                    chats.load(conversation)
+                }
+            }
+        }
+    }
+}
+
+private struct WatchConversationRow: View {
+    let conversation: WatchConversation
+    let localMessage: ChatMessage?
+
+    private static let clockFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
+    private var latestLocalMessage: ChatMessage? {
+        guard let localMessage else { return nil }
+        guard let phoneDate = conversation.lastMessageAt else { return localMessage }
+        return localMessage.at >= phoneDate ? localMessage : nil
+    }
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Text(conversation.name.first.map { String($0) } ?? "鱼")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(width: 28, height: 28)
+                .background(
+                    LinearGradient(colors: [.indigo, .blue], startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: Circle()
+                )
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Text(conversation.name)
+                        .font(.footnote.weight(.semibold))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let date = latestLocalMessage?.at ?? conversation.lastMessageAt {
+                        Text(Self.clockFormatter.string(from: date))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                    }
+                }
+                Text((latestLocalMessage?.text ?? conversation.lastMessage ?? "还没聊过")
+                    .components(separatedBy: .newlines).joined(separator: " "))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+@MainActor
+private struct WatchChatView: View {
+    let conversation: WatchConversation
+    @ObservedObject var chats: WatchChats
+
+    private var id: UUID { conversation.id }
+    private var thread: Conversation? { chats.threads[id] }
+    private var busy: Bool { chats.sending.contains(id) }
+    private var ready: Bool { conversation.endpoint.requestSettings.isReady }
+    private var draft: Binding<String> {
+        Binding(get: { chats.drafts[id] ?? "" }, set: { chats.drafts[id] = $0 })
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 6) {
+                    ForEach(thread?.timeline ?? []) { message in
+                        bubble(message)
+                    }
+                    Color.clear.frame(height: 1).id("bottom")
+                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 3)
+            }
+            .onAppear {
+                chats.load(conversation)
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
+            .onChange(of: thread?.timeline.last?.id) { _, _ in
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
+        }
+        .navigationTitle(conversation.name)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            composer
+        }
+    }
+
+    private func bubble(_ message: ChatMessage) -> some View {
+        let own = message.role == .user
+        return HStack(spacing: 0) {
+            if own { Spacer(minLength: 20) }
+            Text(message.text)
+                .font(.system(size: 13))
+                .foregroundStyle(own ? Color.white : Color.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(own ? Color.blue : Color.gray.opacity(0.3), in: RoundedRectangle(cornerRadius: 10))
+            if !own { Spacer(minLength: 20) }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var composer: some View {
+        VStack(spacing: 4) {
+            if busy {
+                Text("正在发送…").font(.caption2).foregroundStyle(.secondary)
+            } else if !ready {
+                Text("请在 iPhone 上配置接口").font(.caption2).foregroundStyle(.secondary)
+            } else if thread?.pendingMessage != nil {
+                VStack(spacing: 2) {
+                    Text(chats.errors[id] ?? "消息待确认")
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                    Button("重试") { Task { await chats.send(conversation, retry: true) } }
+                        .font(.caption2)
+                }
+            }
+            HStack(spacing: 4) {
+                TextField("说点什么", text: draft)
+                    .font(.footnote)
+                    .disabled(!ready)
+                Button {
+                    Task { await chats.send(conversation) }
+                } label: {
+                    Image(systemName: "paperplane.fill")
+                        .font(.footnote)
+                }
+                .accessibilityLabel("发送")
+                .disabled(!ready || busy || thread?.pendingMessage != nil
+                          || draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 3)
+        .background(.regularMaterial)
+    }
+}
+import Combine
+import Foundation
+
+@MainActor
+final class WatchChats: ObservableObject {
+    @Published private(set) var threads: [UUID: Conversation] = [:]
+    @Published private(set) var sending: Set<UUID> = []
+    @Published private(set) var errors: [UUID: String] = [:]
+    @Published var drafts: [UUID: String] = [:]
+
+    func load(_ conversation: WatchConversation) {
+        guard threads[conversation.id] == nil else { return }
+        if let data = UserDefaults.standard.data(forKey: storageKey(for: conversation.id)),
+           let cached = try? JSONDecoder().decode(Conversation.self, from: data),
+           cached.id == conversation.id {
+            threads[conversation.id] = cached
+        } else {
+            var thread = Conversation(name: conversation.name)
+            thread.id = conversation.id
+            threads[conversation.id] = thread
+        }
+    }
+
+    func send(_ conversation: WatchConversation, retry: Bool = false) async {
+        let id = conversation.id
+        let settings = conversation.endpoint.requestSettings
+        guard settings.isReady, !sending.contains(id) else { return }
+        load(conversation)
+        guard var thread = threads[id] else { return }
+
+        let pending: ChatMessage
+        if retry {
+            guard let existing = thread.pendingMessage else { return }
+            pending = existing
+        } else {
+            guard let staged = thread.stage(drafts[id] ?? "") else { return }
+            pending = staged
+            drafts[id] = nil
+        }
+        save(thread)
+        errors[id] = nil
+        sending.insert(id)
+        defer { sending.remove(id) }
+
+        do {
+            let reply = try await ChatClient(settings: settings).send(history: thread.messages, pending: pending)
+            if thread.complete(pending.id, reply: reply) { save(thread) }
+        } catch {
+            errors[id] = error.localizedDescription
+        }
+    }
+
+    private func save(_ thread: Conversation) {
+        threads[thread.id] = thread
+        if let data = try? JSONEncoder().encode(thread) {
+            UserDefaults.standard.set(data, forKey: storageKey(for: thread.id))
+        }
+    }
+
+    private func storageKey(for id: UUID) -> String {
+        "watch.history.v1.\(id.uuidString)"
+    }
+}
+INFO: Could not find files for the given pattern(s).
+INFO: Could not find files for the given pattern(s).
+
+apply patch
+patch: completed
+D:\fish-tools\fish-watch\Sources\Watch\WatchChatView.swift
+diff --git a/Sources/Shared/Conversation.swift b/Sources/Shared/Conversation.swift
+index b71a4b95902f589c5eefeef35d4e0e23ccf601e6..89d49c94fe95f8ed69bdaf70eda135e1472dd3ff
+--- a/Sources/Shared/Conversation.swift
++++ b/Sources/Shared/Conversation.swift
+@@ -106,6 +106,11 @@
+     static func save(_ conversations: [Conversation], to defaults: UserDefaults = .standard) {
+         guard let data = try? JSONEncoder().encode(conversations) else { return }
+         defaults.set(data, forKey: key)
++        #if os(iOS)
++        if defaults === UserDefaults.standard {
++            DispatchQueue.main.async { PhoneLink.shared.flushConversations() }
++        }
++        #endif
+     }
+ 
+     static func seedIfNeeded(from defaults: UserDefaults = .standard) -> [Conversation] {
+@@ -121,3 +126,20 @@
+         return seeded
+     }
+ }
++
++struct WatchConversation: Identifiable, Codable, Equatable {
++    let id: UUID
++    let name: String
++    let endpoint: ConvoEndpoint
++    let lastMessage: String?
++    let lastMessageAt: Date?
++
++    init(_ conversation: Conversation) {
++        id = conversation.id
++        name = conversation.name
++        endpoint = conversation.endpoint
++        let last = conversation.pendingMessage ?? conversation.messages.last
++        lastMessage = last?.text
++        lastMessageAt = last?.at
++    }
++}
+diff --git a/Sources/Shared/PhoneLink.swift b/Sources/Shared/PhoneLink.swift
+index a793d68dcf2e47caf81f74ddd974116e19b6d6d1..b22a554465b4ac7d65376c47743de667b7a96a37
+--- a/Sources/Shared/PhoneLink.swift
++++ b/Sources/Shared/PhoneLink.swift
+@@ -2,10 +2,16 @@
+ import Foundation
+ import WatchConnectivity
+ 
+-/// Transfers the selected conversation's settings, not its chat history.
+ final class PhoneLink: NSObject, WCSessionDelegate, ObservableObject {
+     static let shared = PhoneLink()
+-    @Published private(set) var incoming: WatchSelection?
++    #if os(watchOS)
++    private static let conversationsKey = "watch.conversations.v1"
++    @Published private(set) var conversations: [WatchConversation] = {
++        guard let data = UserDefaults.standard.data(forKey: PhoneLink.conversationsKey),
++              let rows = try? JSONDecoder().decode([WatchConversation].self, from: data) else { return [] }
++        return rows
++    }()
++    #endif
+     private var started = false
+ 
+     @MainActor
+@@ -21,18 +27,18 @@
+     @MainActor
+     func publish(_ selection: WatchSelection) {
+         selection.save()
+-        flushSelection()
++        flushConversations()
+     }
+ 
+     @MainActor
+-    private func flushSelection() {
++    func flushConversations() {
+         guard WCSession.isSupported(), WCSession.default.activationState == .activated,
+-              let data = try? JSONEncoder().encode(WatchSelection.load()) else { return }
++              let list = try? JSONEncoder().encode(ConvoStore.load().map { WatchConversation($0) }),
++              let selection = try? JSONEncoder().encode(WatchSelection.load()) else { return }
+         do {
+-            try WCSession.default.updateApplicationContext(["selection": data])
++            try WCSession.default.updateApplicationContext(["conversations": list, "selection": selection])
+         } catch {
+-            // The latest selection remains saved; activation or selecting the chat again retries it.
+-            NSLog("FishWatch could not sync the watch selection.")
++            NSLog("FishWatch could not sync watch conversations.")
+         }
+     }
+ 
+@@ -43,7 +49,7 @@
+     func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
+         guard activationState == .activated else { return }
+         #if os(iOS)
+-        DispatchQueue.main.async { self.flushSelection() }
++        DispatchQueue.main.async { self.flushConversations() }
+         #elseif os(watchOS)
+         apply(session.receivedApplicationContext)
+         #endif
+@@ -57,11 +63,11 @@
+ 
+     #if os(watchOS)
+     private func apply(_ context: [String: Any]) {
+-        guard let data = context["selection"] as? Data,
+-              let value = try? JSONDecoder().decode(WatchSelection.self, from: data) else { return }
++        guard let data = context["conversations"] as? Data,
++              let rows = try? JSONDecoder().decode([WatchConversation].self, from: data) else { return }
+         DispatchQueue.main.async {
+-            value.save()
+-            self.incoming = value
++            UserDefaults.standard.set(data, forKey: Self.conversationsKey)
++            self.conversations = rows
+         }
+     }
+     #endif
+diff --git a/Sources/Watch/WatchChatView.swift b/Sources/Watch/WatchChatView.swift
+index 640a2c18b42aba0832b72ee2459b4b30ea3c03e4..f9cb99986ed0f76914ea2cf3d9350735065cb149
+--- a/Sources/Watch/WatchChatView.swift
++++ b/Sources/Watch/WatchChatView.swift
+@@ -1,113 +1,194 @@
+-import SwiftUI
+-
+-@main
+-struct FishWatchWatchApp: App {
+-    var body: some Scene {
+-        WindowGroup {
+-            NavigationStack { WatchChatView() }
+-        }
+-    }
+-}
+-
+-struct WatchChatView: View {
+-    @State private var savedSelection = WatchSelection.load()
+-    @State private var threads: [WatchSelection.HistoryKey: Conversation] = [:]
+-    @State private var sending: Set<WatchSelection.HistoryKey> = []
+-    @State private var errors: [WatchSelection.HistoryKey: String] = [:]
+-    @State private var drafts: [WatchSelection.HistoryKey: String] = [:]
+-    @ObservedObject private var link = PhoneLink.shared
+-
+-    private var selection: WatchSelection { link.incoming ?? savedSelection }
+-    private var key: WatchSelection.HistoryKey? { selection.historyKey }
+-    private var currentThread: Conversation? { key.flatMap { threads[$0] } }
+-    private var busy: Bool { key.map { sending.contains($0) } ?? false }
+-    private var errorText: String? { key.flatMap { errors[$0] } }
+-
+-    var body: some View {
+-        ScrollViewReader { proxy in
+-            List {
+-                if key == nil {
+-                    Text("请先在 iPhone 上打开已配置接口的对话。").font(.footnote)
+-                }
+-                ForEach(currentThread?.timeline ?? []) { message in
+-                    Text(message.text)
+-                        .font(.footnote)
+-                        .foregroundStyle(message.role == .user ? .blue : .primary)
+-                        .listRowBackground(Color.clear)
+-                        .id(message.id)
+-                }
+-                if busy {
+-                    Text("她正在打字…").font(.footnote).foregroundStyle(.secondary)
+-                }
+-            }
+-            .onChange(of: currentThread?.timeline.last?.id) { _, id in
+-                if let id { proxy.scrollTo(id, anchor: .bottom) }
+-            }
+-        }
+-        .navigationTitle(selection.name.isEmpty ? "鱼信" : selection.name)
+-        .safeAreaInset(edge: .bottom) {
+-            VStack(spacing: 4) {
+-                if let errorText {
+-                    Text(errorText).font(.caption2).foregroundStyle(.red).lineLimit(2)
+-                }
+-                if currentThread?.pendingMessage != nil, !busy {
+-                    Button("重试待确认消息") {
+-                        guard let key else { return }
+-                        Task { await send(for: key, retry: true) }
+-                    }
+-                        .font(.footnote)
+-                }
+-                HStack(spacing: 6) {
+-                    TextField("说点什么", text: draftBinding(for: key))
+-                        .textFieldStyle(.plain)
+-                    Button {
+-                        guard let key else { return }
+-                        Task { await send(for: key) }
+-                    } label: {
+-                        Image(systemName: "paperplane.fill")
+-                    }
+-                    .disabled(key == nil || busy || currentThread?.pendingMessage != nil
+-                              || (key.flatMap { drafts[$0] } ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+-                }
+-            }
+-            .padding(.horizontal, 6)
+-            .padding(.bottom, 4)
+-        }
+-        .onAppear {
+-            savedSelection = WatchSelection.load()
+-            link.start()
+-        }
+-    }
+-
+-    private func draftBinding(for key: WatchSelection.HistoryKey?) -> Binding<String> {
+-        Binding(
+-            get: { key.flatMap { drafts[$0] } ?? "" },
+-            set: { if let key { drafts[key] = $0 } }
+-        )
+-    }
+-
+-    @MainActor
+-    private func send(for key: WatchSelection.HistoryKey, retry: Bool = false) async {
+-        guard key == self.key, !sending.contains(key) else { return }
+-        var thread = threads[key] ?? Conversation(name: selection.name)
+-        let pending: ChatMessage
+-        if retry {
+-            guard let existing = thread.pendingMessage else { return }
+-            pending = existing
+-        } else {
+-            guard let staged = thread.stage(drafts[key] ?? "") else { return }
+-            pending = staged
+-            drafts[key] = nil
+-        }
+-        threads[key] = thread
+-        errors[key] = nil
+-        sending.insert(key)
+-        defer { sending.remove(key) }
+-        do {
+-            let reply = try await ChatClient(settings: key.endpoint).send(history: thread.messages, pending: pending)
+-            if thread.complete(pending.id, reply: reply) { threads[key] = thread }
+-        } catch {
+-            errors[key] = error.localizedDescription
+-        }
+-    }
+-}
++import Foundation
++import SwiftUI
++
++@main
++struct FishWatchWatchApp: App {
++    var body: some Scene {
++        WindowGroup { WatchConversationList() }
++    }
++}
++
++@MainActor
++private struct WatchConversationList: View {
++    @ObservedObject private var link = PhoneLink.shared
++    @StateObject private var chats = WatchChats()
++    @State private var path: [UUID] = []
++
++    var body: some View {
++        NavigationStack(path: $path) {
++            List {
++                if link.conversations.isEmpty {
++                    Text("先在 iPhone 上新建对话")
++                        .font(.footnote)
++                        .foregroundStyle(.secondary)
++                }
++                ForEach(link.conversations) { conversation in
++                    NavigationLink(value: conversation.id) {
++                        WatchConversationRow(
++                            conversation: conversation,
++                            localMessage: chats.threads[conversation.id]?.timeline.last
++                        )
++                    }
++                }
++            }
++            .navigationTitle("鱼信")
++            .navigationDestination(for: UUID.self) { id in
++                if let conversation = link.conversations.first(where: { $0.id == id }) {
++                    WatchChatView(conversation: conversation, chats: chats)
++                }
++            }
++            .onAppear { link.start() }
++            .onChange(of: link.conversations, initial: true) { _, conversations in
++                let ids = Set(conversations.map(\.id))
++                path.removeAll { !ids.contains($0) }
++                for conversation in conversations {
++                    chats.load(conversation)
++                }
++            }
++        }
++    }
++}
++
++private struct WatchConversationRow: View {
++    let conversation: WatchConversation
++    let localMessage: ChatMessage?
++
++    private static let clockFormatter: DateFormatter = {
++        let formatter = DateFormatter()
++        formatter.locale = Locale(identifier: "en_US_POSIX")
++        formatter.dateFormat = "HH:mm"
++        return formatter
++    }()
++
++    private var latestLocalMessage: ChatMessage? {
++        guard let localMessage else { return nil }
++        guard let phoneDate = conversation.lastMessageAt else { return localMessage }
++        return localMessage.at >= phoneDate ? localMessage : nil
++    }
++
++    var body: some View {
++        HStack(spacing: 7) {
++            Text(conversation.name.first.map { String($0) } ?? "鱼")
++                .font(.footnote.weight(.semibold))
++                .foregroundStyle(.white)
++                .frame(width: 28, height: 28)
++                .background(
++                    LinearGradient(colors: [.indigo, .blue], startPoint: .topLeading, endPoint: .bottomTrailing),
++                    in: Circle()
++                )
++                .accessibilityHidden(true)
++            VStack(alignment: .leading, spacing: 2) {
++                HStack(spacing: 4) {
++                    Text(conversation.name)
++                        .font(.footnote.weight(.semibold))
++                        .lineLimit(1)
++                        .frame(maxWidth: .infinity, alignment: .leading)
++                    if let date = latestLocalMessage?.at ?? conversation.lastMessageAt {
++                        Text(Self.clockFormatter.string(from: date))
++                            .font(.caption2.monospacedDigit())
++                            .foregroundStyle(.secondary)
++                            .fixedSize()
++                    }
++                }
++                Text((latestLocalMessage?.text ?? conversation.lastMessage ?? "还没聊过")
++                    .components(separatedBy: .newlines).joined(separator: " "))
++                    .font(.caption2)
++                    .foregroundStyle(.secondary)
++                    .lineLimit(1)
++            }
++        }
++        .accessibilityElement(children: .combine)
++    }
++}
++
++@MainActor
++private struct WatchChatView: View {
++    let conversation: WatchConversation
++    @ObservedObject var chats: WatchChats
++
++    private var id: UUID { conversation.id }
++    private var thread: Conversation? { chats.threads[id] }
++    private var busy: Bool { chats.sending.contains(id) }
++    private var ready: Bool { conversation.endpoint.requestSettings.isReady }
++    private var draft: Binding<String> {
++        Binding(get: { chats.drafts[id] ?? "" }, set: { chats.drafts[id] = $0 })
++    }
++
++    var body: some View {
++        ScrollViewReader { proxy in
++            ScrollView {
++                LazyVStack(spacing: 6) {
++                    ForEach(thread?.timeline ?? []) { message in
++                        bubble(message)
++                    }
++                    Color.clear.frame(height: 1).id("bottom")
++                }
++                .padding(.horizontal, 4)
++                .padding(.vertical, 3)
++            }
++            .onAppear {
++                chats.load(conversation)
++                proxy.scrollTo("bottom", anchor: .bottom)
++            }
++            .onChange(of: thread?.timeline.last?.id) { _, _ in
++                proxy.scrollTo("bottom", anchor: .bottom)
++            }
++        }
++        .navigationTitle(conversation.name)
++        .safeAreaInset(edge: .bottom, spacing: 0) {
++            composer
++        }
++    }
++
++    private func bubble(_ message: ChatMessage) -> some View {
++        let own = message.role == .user
++        return HStack(spacing: 0) {
++            if own { Spacer(minLength: 20) }
++            Text(message.text)
++                .font(.system(size: 13))
++                .foregroundStyle(own ? Color.white : Color.primary)
++                .fixedSize(horizontal: false, vertical: true)
++                .padding(.horizontal, 8)
++                .padding(.vertical, 5)
++                .background(own ? Color.blue : Color.gray.opacity(0.3), in: RoundedRectangle(cornerRadius: 10))
++            if !own { Spacer(minLength: 20) }
++        }
++        .frame(maxWidth: .infinity)
++    }
++
++    private var composer: some View {
++        VStack(spacing: 4) {
++            if busy {
++                Text("正在发送…").font(.caption2).foregroundStyle(.secondary)
++            } else if !ready {
++                Text("请在 iPhone 上配置接口").font(.caption2).foregroundStyle(.secondary)
++            } else if thread?.pendingMessage != nil {
++                VStack(spacing: 2) {
++                    Text(chats.errors[id] ?? "消息待确认")
++                        .font(.caption2)
++                        .foregroundStyle(.red)
++                        .lineLimit(2)
++                    Button("重试") { Task { await chats.send(conversation, retry: true) } }
++                        .font(.caption2)
++                }
++            }
++            HStack(spacing: 4) {
++                TextField("说点什么", text: draft)
++                    .font(.footnote)
++                    .disabled(!ready)
++                Button {
++                    Task { await chats.send(conversation) }
++                } label: {
++                    Image(systemName: "paperplane.fill")
++                        .font(.footnote)
++                }
++                .accessibilityLabel("发送")
++                .disabled(!ready || busy || thread?.pendingMessage != nil
++                          || draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
++            }
++        }
++        .padding(.horizontal, 4)
++        .padding(.vertical, 3)
++        .background(.regularMaterial)
++    }
++}
+diff --git a/Sources/Watch/WatchChats.swift b/Sources/Watch/WatchChats.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c4e032abf35678a7b4272c289f8302f4a269981
+--- /dev/null
++++ b/Sources/Watch/WatchChats.swift
+@@ -0,0 +1,63 @@
++import Combine
++import Foundation
++
++@MainActor
++final class WatchChats: ObservableObject {
++    @Published private(set) var threads: [UUID: Conversation] = [:]
++    @Published private(set) var sending: Set<UUID> = []
++    @Published private(set) var errors: [UUID: String] = [:]
++    @Published var drafts: [UUID: String] = [:]
++
++    func load(_ conversation: WatchConversation) {
++        guard threads[conversation.id] == nil else { return }
++        if let data = UserDefaults.standard.data(forKey: storageKey(for: conversation.id)),
++           let cached = try? JSONDecoder().decode(Conversation.self, from: data),
++           cached.id == conversation.id {
++            threads[conversation.id] = cached
++        } else {
++            var thread = Conversation(name: conversation.name)
++            thread.id = conversation.id
++            threads[conversation.id] = thread
++        }
++    }
++
++    func send(_ conversation: WatchConversation, retry: Bool = false) async {
++        let id = conversation.id
++        let settings = conversation.endpoint.requestSettings
++        guard settings.isReady, !sending.contains(id) else { return }
++        load(conversation)
++        guard var thread = threads[id] else { return }
++
++        let pending: ChatMessage
++        if retry {
++            guard let existing = thread.pendingMessage else { return }
++            pending = existing
++        } else {
++            guard let staged = thread.stage(drafts[id] ?? "") else { return }
++            pending = staged
++            drafts[id] = nil
++        }
++        save(thread)
++        errors[id] = nil
++        sending.insert(id)
++        defer { sending.remove(id) }
++
++        do {
++            let reply = try await ChatClient(settings: settings).send(history: thread.messages, pending: pending)
++            if thread.complete(pending.id, reply: reply) { save(thread) }
++        } catch {
++            errors[id] = error.localizedDescription
++        }
++    }
++
++    private func save(_ thread: Conversation) {
++        threads[thread.id] = thread
++        if let data = try? JSONEncoder().encode(thread) {
++            UserDefaults.standard.set(data, forKey: storageKey(for: thread.id))
++        }
++    }
++
++    private func storageKey(for id: UUID) -> String {
++        "watch.history.v1.\(id.uuidString)"
++    }
++}
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'git -c core.safecrlf=false diff --check; git -c core.safecrlf=false diff --name-only; git ls-files --others --exclude-standard -- Sources; git diff --exit-code -- Sources/iOS project.yml' in D:\fish-tools\fish-watch
+ succeeded in 131ms:
+Sources/Shared/Conversation.swift
+Sources/Shared/PhoneLink.swift
+Sources/Watch/WatchChatView.swift
+Sources/Watch/WatchChats.swift
+
+codex
+已按规格重做手表端。首页「鱼信」显示完整对话列表，每行有首字头像、名称、单行消息预览和 `HH:mm` 时间。点进对话可查看左灰右蓝的聊天气泡，返回列表即可切换。输入区使用 `safeAreaInset`，聊天页会滚动到最新消息，并显示发送状态和失败重试。
+
+iPhone 通过 WatchConnectivity 同步全部对话及其接口配置和消息摘要。手表按对话 ID 保存聊天记录和待确认消息，离线时可查看本地历史，重试沿用原消息 ID。当前网关没有规格指定的 `/sessions/{model}/messages` 路由，因此聊天历史采用规格允许的 v1 本地缓存方案。
+
+只修改了 `Sources/Watch` 和必要的 `Sources/Shared` 文件，iOS 界面和工程配置未改。已逐文件核对 Swift 语法、类型及调用关系，`git diff --check` 通过。当前 Windows 环境没有 `swiftc` 或 `xcodebuild`，两端编译和真机同步仍未验证。
+tokens used
+47,725
+已按规格重做手表端。首页「鱼信」显示完整对话列表，每行有首字头像、名称、单行消息预览和 `HH:mm` 时间。点进对话可查看左灰右蓝的聊天气泡，返回列表即可切换。输入区使用 `safeAreaInset`，聊天页会滚动到最新消息，并显示发送状态和失败重试。
+
+iPhone 通过 WatchConnectivity 同步全部对话及其接口配置和消息摘要。手表按对话 ID 保存聊天记录和待确认消息，离线时可查看本地历史，重试沿用原消息 ID。当前网关没有规格指定的 `/sessions/{model}/messages` 路由，因此聊天历史采用规格允许的 v1 本地缓存方案。
+
+只修改了 `Sources/Watch` 和必要的 `Sources/Shared` 文件，iOS 界面和工程配置未改。已逐文件核对 Swift 语法、类型及调用关系，`git diff --check` 通过。当前 Windows 环境没有 `swiftc` 或 `xcodebuild`，两端编译和真机同步仍未验证。

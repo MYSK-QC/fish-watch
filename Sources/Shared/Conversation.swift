@@ -106,6 +106,11 @@ enum ConvoStore {
     static func save(_ conversations: [Conversation], to defaults: UserDefaults = .standard) {
         guard let data = try? JSONEncoder().encode(conversations) else { return }
         defaults.set(data, forKey: key)
+        #if os(iOS)
+        if defaults === UserDefaults.standard {
+            DispatchQueue.main.async { PhoneLink.shared.flushConversations() }
+        }
+        #endif
     }
 
     static func seedIfNeeded(from defaults: UserDefaults = .standard) -> [Conversation] {
@@ -119,5 +124,22 @@ enum ConvoStore {
         ]
         save(seeded, to: defaults)
         return seeded
+    }
+}
+
+struct WatchConversation: Identifiable, Codable, Equatable {
+    let id: UUID
+    let name: String
+    let endpoint: ConvoEndpoint
+    let lastMessage: String?
+    let lastMessageAt: Date?
+
+    init(_ conversation: Conversation) {
+        id = conversation.id
+        name = conversation.name
+        endpoint = conversation.endpoint
+        let last = conversation.pendingMessage ?? conversation.messages.last
+        lastMessage = last?.text
+        lastMessageAt = last?.at
     }
 }

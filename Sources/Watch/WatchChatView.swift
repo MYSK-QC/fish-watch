@@ -1,113 +1,194 @@
+import Foundation
 import SwiftUI
 
 @main
 struct FishWatchWatchApp: App {
     var body: some Scene {
-        WindowGroup {
-            NavigationStack { WatchChatView() }
+        WindowGroup { WatchConversationList() }
+    }
+}
+
+@MainActor
+private struct WatchConversationList: View {
+    @ObservedObject private var link = PhoneLink.shared
+    @StateObject private var chats = WatchChats()
+    @State private var path: [UUID] = []
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            List {
+                if link.conversations.isEmpty {
+                    Text("先在 iPhone 上新建对话")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(link.conversations) { conversation in
+                    NavigationLink(value: conversation.id) {
+                        WatchConversationRow(
+                            conversation: conversation,
+                            localMessage: chats.threads[conversation.id]?.timeline.last
+                        )
+                    }
+                }
+            }
+            .navigationTitle("鱼信")
+            .navigationDestination(for: UUID.self) { id in
+                if let conversation = link.conversations.first(where: { $0.id == id }) {
+                    WatchChatView(conversation: conversation, chats: chats)
+                }
+            }
+            .onAppear { link.start() }
+            .onChange(of: link.conversations, initial: true) { _, conversations in
+                let ids = Set(conversations.map(\.id))
+                path.removeAll { !ids.contains($0) }
+                for conversation in conversations {
+                    chats.load(conversation)
+                }
+            }
         }
     }
 }
 
-struct WatchChatView: View {
-    @State private var savedSelection = WatchSelection.load()
-    @State private var threads: [WatchSelection.HistoryKey: Conversation] = [:]
-    @State private var sending: Set<WatchSelection.HistoryKey> = []
-    @State private var errors: [WatchSelection.HistoryKey: String] = [:]
-    @State private var drafts: [WatchSelection.HistoryKey: String] = [:]
-    @ObservedObject private var link = PhoneLink.shared
+private struct WatchConversationRow: View {
+    let conversation: WatchConversation
+    let localMessage: ChatMessage?
 
-    private var selection: WatchSelection { link.incoming ?? savedSelection }
-    private var key: WatchSelection.HistoryKey? { selection.historyKey }
-    private var currentThread: Conversation? { key.flatMap { threads[$0] } }
-    private var busy: Bool { key.map { sending.contains($0) } ?? false }
-    private var errorText: String? { key.flatMap { errors[$0] } }
+    private static let clockFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
+    private var latestLocalMessage: ChatMessage? {
+        guard let localMessage else { return nil }
+        guard let phoneDate = conversation.lastMessageAt else { return localMessage }
+        return localMessage.at >= phoneDate ? localMessage : nil
+    }
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Text(conversation.name.first.map { String($0) } ?? "鱼")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(width: 28, height: 28)
+                .background(
+                    LinearGradient(colors: [.indigo, .blue], startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: Circle()
+                )
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Text(conversation.name)
+                        .font(.footnote.weight(.semibold))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let date = latestLocalMessage?.at ?? conversation.lastMessageAt {
+                        Text(Self.clockFormatter.string(from: date))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                    }
+                }
+                Text((latestLocalMessage?.text ?? conversation.lastMessage ?? "还没聊过")
+                    .components(separatedBy: .newlines).joined(separator: " "))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+@MainActor
+private struct WatchChatView: View {
+    let conversation: WatchConversation
+    @ObservedObject var chats: WatchChats
+
+    private var id: UUID { conversation.id }
+    private var thread: Conversation? { chats.threads[id] }
+    private var busy: Bool { chats.sending.contains(id) }
+    private var ready: Bool { conversation.endpoint.requestSettings.isReady }
+    private var draft: Binding<String> {
+        Binding(get: { chats.drafts[id] ?? "" }, set: { chats.drafts[id] = $0 })
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
-            List {
-                if key == nil {
-                    Text("请先在 iPhone 上打开已配置接口的对话。").font(.footnote)
+            ScrollView {
+                LazyVStack(spacing: 6) {
+                    ForEach(thread?.timeline ?? []) { message in
+                        bubble(message)
+                    }
+                    Color.clear.frame(height: 1).id("bottom")
                 }
-                ForEach(currentThread?.timeline ?? []) { message in
-                    Text(message.text)
-                        .font(.footnote)
-                        .foregroundStyle(message.role == .user ? .blue : .primary)
-                        .listRowBackground(Color.clear)
-                        .id(message.id)
-                }
-                if busy {
-                    Text("她正在打字…").font(.footnote).foregroundStyle(.secondary)
-                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 3)
             }
-            .onChange(of: currentThread?.timeline.last?.id) { _, id in
-                if let id { proxy.scrollTo(id, anchor: .bottom) }
+            .onAppear {
+                chats.load(conversation)
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
+            .onChange(of: thread?.timeline.last?.id) { _, _ in
+                proxy.scrollTo("bottom", anchor: .bottom)
             }
         }
-        .navigationTitle(selection.name.isEmpty ? "鱼信" : selection.name)
-        .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 4) {
-                if let errorText {
-                    Text(errorText).font(.caption2).foregroundStyle(.red).lineLimit(2)
-                }
-                if currentThread?.pendingMessage != nil, !busy {
-                    Button("重试待确认消息") {
-                        guard let key else { return }
-                        Task { await send(for: key, retry: true) }
-                    }
-                        .font(.footnote)
-                }
-                HStack(spacing: 6) {
-                    TextField("说点什么", text: draftBinding(for: key))
-                        .textFieldStyle(.plain)
-                    Button {
-                        guard let key else { return }
-                        Task { await send(for: key) }
-                    } label: {
-                        Image(systemName: "paperplane.fill")
-                    }
-                    .disabled(key == nil || busy || currentThread?.pendingMessage != nil
-                              || (key.flatMap { drafts[$0] } ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-            .padding(.horizontal, 6)
-            .padding(.bottom, 4)
-        }
-        .onAppear {
-            savedSelection = WatchSelection.load()
-            link.start()
+        .navigationTitle(conversation.name)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            composer
         }
     }
 
-    private func draftBinding(for key: WatchSelection.HistoryKey?) -> Binding<String> {
-        Binding(
-            get: { key.flatMap { drafts[$0] } ?? "" },
-            set: { if let key { drafts[key] = $0 } }
-        )
+    private func bubble(_ message: ChatMessage) -> some View {
+        let own = message.role == .user
+        return HStack(spacing: 0) {
+            if own { Spacer(minLength: 20) }
+            Text(message.text)
+                .font(.system(size: 13))
+                .foregroundStyle(own ? Color.white : Color.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(own ? Color.blue : Color.gray.opacity(0.3), in: RoundedRectangle(cornerRadius: 10))
+            if !own { Spacer(minLength: 20) }
+        }
+        .frame(maxWidth: .infinity)
     }
 
-    @MainActor
-    private func send(for key: WatchSelection.HistoryKey, retry: Bool = false) async {
-        guard key == self.key, !sending.contains(key) else { return }
-        var thread = threads[key] ?? Conversation(name: selection.name)
-        let pending: ChatMessage
-        if retry {
-            guard let existing = thread.pendingMessage else { return }
-            pending = existing
-        } else {
-            guard let staged = thread.stage(drafts[key] ?? "") else { return }
-            pending = staged
-            drafts[key] = nil
+    private var composer: some View {
+        VStack(spacing: 4) {
+            if busy {
+                Text("正在发送…").font(.caption2).foregroundStyle(.secondary)
+            } else if !ready {
+                Text("请在 iPhone 上配置接口").font(.caption2).foregroundStyle(.secondary)
+            } else if thread?.pendingMessage != nil {
+                VStack(spacing: 2) {
+                    Text(chats.errors[id] ?? "消息待确认")
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                    Button("重试") { Task { await chats.send(conversation, retry: true) } }
+                        .font(.caption2)
+                }
+            }
+            HStack(spacing: 4) {
+                TextField("说点什么", text: draft)
+                    .font(.footnote)
+                    .disabled(!ready)
+                Button {
+                    Task { await chats.send(conversation) }
+                } label: {
+                    Image(systemName: "paperplane.fill")
+                        .font(.footnote)
+                }
+                .accessibilityLabel("发送")
+                .disabled(!ready || busy || thread?.pendingMessage != nil
+                          || draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
         }
-        threads[key] = thread
-        errors[key] = nil
-        sending.insert(key)
-        defer { sending.remove(key) }
-        do {
-            let reply = try await ChatClient(settings: key.endpoint).send(history: thread.messages, pending: pending)
-            if thread.complete(pending.id, reply: reply) { threads[key] = thread }
-        } catch {
-            errors[key] = error.localizedDescription
-        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 3)
+        .background(.regularMaterial)
     }
 }
