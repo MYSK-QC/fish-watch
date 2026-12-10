@@ -12,6 +12,19 @@ struct Conversation: Identifiable, Codable, Equatable {
     var endpoint: ConvoEndpoint
     var messages: [ChatMessage]
     var pendingMessage: ChatMessage?
+    // Optional so existing local conversations decode without migration.
+    var inboxCursor: Int?
+
+    mutating func mergeInbox(_ rows: [ProactiveInboxMessage]) {
+        for row in rows where row.cursor > (inboxCursor ?? 0) {
+            if !messages.contains(where: { $0.id == row.id }) {
+                messages.append(ChatMessage(role: .assistant, text: row.text,
+                                            at: Date(timeIntervalSince1970: row.atMS / 1000), id: row.id))
+            }
+            inboxCursor = row.cursor
+        }
+    }
+
 
     init(name: String, endpoint: ConvoEndpoint = ConvoEndpoint(), messages: [ChatMessage] = []) {
         self.id = UUID()

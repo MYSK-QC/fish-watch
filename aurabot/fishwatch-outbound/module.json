@@ -1,0 +1,11 @@
+{
+  "id": "fishwatch-outbound",
+  "name": "FishWatch 主动消息出口",
+  "version": "0.1.0",
+  "api": 1,
+  "description": "将目的引擎选定的主人私聊投递到 FishWatch 收件箱",
+  "defaults": { "purposeToWatch": false },
+  "settings": [
+    { "key": "purposeToWatch", "label": "我的主动搭话只发到 FishWatch", "type": "switch", "hint": "需目的引擎补丁与网关收件箱；未开启时保留原投递路径。" }
+  ]
+}

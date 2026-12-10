@@ -37,3 +37,5 @@ npm test
 ```
 
 测试只使用回环 HTTP 和模拟上游。
+
+可选的 Aurabot 主动文字收件功能见 [接线和隔离测试](../docs/proactive-inbox.md)。未配置时不启动写入口。

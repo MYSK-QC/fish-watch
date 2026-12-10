@@ -7,8 +7,8 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var text: String
     var at: Date
 
-    init(role: Role, text: String, at: Date = Date()) {
-        self.id = UUID()
+    init(role: Role, text: String, at: Date = Date(), id: UUID = UUID()) {
+        self.id = id
         self.role = role
         self.text = text
         self.at = at

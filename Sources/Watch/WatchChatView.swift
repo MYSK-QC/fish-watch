@@ -13,6 +13,13 @@ private struct WatchConversationList: View {
     @ObservedObject private var link = PhoneLink.shared
     @StateObject private var chats = WatchChats()
     @State private var path: [UUID] = []
+    @Environment(\.scenePhase) private var scenePhase
+
+    private struct InboxRefresh: Equatable {
+        let active: Bool
+        let conversations: [WatchConversation]
+    }
+
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -38,6 +45,17 @@ private struct WatchConversationList: View {
                 }
             }
             .onAppear { link.start(); link.requestSync() }
+            .task(id: InboxRefresh(active: scenePhase == .active, conversations: link.conversations)) {
+                guard scenePhase == .active else { return }
+                let conversations = link.conversations
+                guard conversations.contains(where: {
+                    ChatClient(settings: $0.endpoint.requestSettings).inboxRouteKey != nil
+                }) else { return }
+                while !Task.isCancelled {
+                    await chats.refreshInbox(conversations)
+                    do { try await Task.sleep(for: .seconds(25)) } catch { return }
+                }
+            }
             .onChange(of: link.conversations, initial: true) { _, conversations in
                 let ids = Set(conversations.map(\.id))
                 path.removeAll { !ids.contains($0) }

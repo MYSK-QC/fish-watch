@@ -3,6 +3,7 @@ import { mkdir, readFile, appendFile, writeFile, rename, rm } from 'node:fs/prom
 import { createServer } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createProactiveInbox } from './proactive.mjs';
 
 const minute = 60_000;
 const day = 24 * 60 * minute;
@@ -140,6 +141,7 @@ export async function createGateway(config, { fetchImpl = fetch, now = Date.now,
   }
 
   await mkdir(dataDir, { recursive: true });
+  const inbox = await createProactiveInbox(config.proactive, { routes, devices: tokens, dir: dataDir, now });
   const messages = (await readOptional(messageFile, '')).split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
   const devices = new Map(JSON.parse(await readOptional(devicesFile, '[]')).map(device => [device.device_id, device]));
   const completed = new Map();
@@ -158,11 +160,12 @@ export async function createGateway(config, { fetchImpl = fetch, now = Date.now,
     return next;
   }
 
-  function authenticate(request) {
+  function authenticate(request, countChat = true) {
     const bearer = /^Bearer\s+(\S+)$/i.exec(request.headers.authorization ?? '');
     const hash = bearer && createHash('sha256').update(bearer[1]).digest();
     const token = hash && tokens.find(entry => timingSafeEqual(hash, entry.hash));
     if (!token) throw new HttpError(401, 'Invalid device token');
+    if (!countChat) return token;
     const time = now();
     token.calls = token.calls.filter(at => time - at < day);
     if (token.calls.length >= 500 || token.calls.filter(at => time - at < minute).length >= 20) {
@@ -189,7 +192,7 @@ export async function createGateway(config, { fetchImpl = fetch, now = Date.now,
     });
   }
 
-  return createServer(async (request, response) => {
+  const server = createServer(async (request, response) => {
     try {
       const url = new URL(request.url, 'http://127.0.0.1');
       const endpoint = request.method + ' ' + url.pathname;
@@ -220,6 +223,10 @@ export async function createGateway(config, { fetchImpl = fetch, now = Date.now,
             message = await operation;
           }
           return sendCompletion(response, message, body.stream === true);
+        }
+        case 'GET /v1/inbox': {
+          if (!inbox) throw new HttpError(404, 'Unknown endpoint');
+          return inbox.page(request, response, url, authenticate(request, false));
         }
         case 'GET /messages': {
           authenticate(request);
@@ -263,6 +270,8 @@ export async function createGateway(config, { fetchImpl = fetch, now = Date.now,
       return json(response, 500, { error: { message: 'Internal server error' } });
     }
   });
+  server.proactiveReceiver = inbox?.receiver;
+  return server;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
@@ -273,7 +282,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     server.on('error', () => {
       console.error('Gateway could not listen on 127.0.0.1:18100');
       process.exitCode = 1;
+      server.proactiveReceiver?.close();
     });
+    if (server.proactiveReceiver) {
+      server.proactiveReceiver.on('error', () => {
+        console.error('Proactive receiver unavailable on 127.0.0.1:18101; chat remains online');
+      });
+      server.proactiveReceiver.listen(18101, '127.0.0.1');
+    }
+    server.once('close', () => server.proactiveReceiver?.close());
     server.listen(18100, '127.0.0.1', () => console.log('Gateway listening on 127.0.0.1:18100'));
   } catch {
     console.error('Gateway startup failed. Check the configuration and data directory.');

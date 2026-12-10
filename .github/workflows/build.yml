@@ -2,10 +2,18 @@ name: build
 
 on:
   push:
-    branches: [main, review/fishwatch-chat-reliability]
+    branches: [main, review/fishwatch-chat-reliability, review/fishwatch-proactive-inbox]
   workflow_dispatch:
 
 jobs:
+  gateway:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cd gateway && npm test
   ipa:
     runs-on: macos-15
     steps:

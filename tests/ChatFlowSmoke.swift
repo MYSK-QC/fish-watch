@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 @main
 enum ChatFlowSmoke {
@@ -56,6 +59,22 @@ enum ChatFlowSmoke {
         precondition(!su.complete(UUID(), reply: "wrong reply"))
         precondition(su.complete(pending.id, reply: "right reply"))
         precondition(su.timeline.count == 2 && su.pendingMessage == nil && !su.canChangeEndpoint)
+        let request = client.makeInboxRequest(after: 7)!
+        precondition(request.url?.absoluteString == "https://first.invalid/v1/inbox?model=su&after=7")
+        precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic")
+        precondition(ChatClient(settings: EndpointSettings(baseURL: "http://external.invalid", token: "x", model: "su")).makeInboxRequest(after: 0) == nil)
+        precondition(ChatClient(settings: EndpointSettings(baseURL: "https://first.invalid", token: "x", model: "lead")).makeInboxRequest(after: 0) == nil)
+        let incomingID = UUID()
+        let event = ProactiveInboxMessage(id: incomingID, cursor: 21, text: "A note she sent first", atMS: 1700000000000)
+        let nextPending = su.stage("Reply while syncing")!
+        su.mergeInbox([event, event])
+        precondition(su.inboxCursor == 21 && su.pendingMessage?.id == nextPending.id)
+        precondition(su.messages.filter { $0.id == incomingID }.count == 1)
+        precondition(su.messages.last?.role == .assistant && ake.messages.isEmpty)
+        let restoredInbox = try JSONDecoder().decode(Conversation.self, from: JSONEncoder().encode(su))
+        precondition(restoredInbox.inboxCursor == 21 && restoredInbox.messages.last?.id == incomingID)
+        precondition(su.complete(nextPending.id, reply: "test reply"))
+        precondition(su.messages.contains { $0.id == incomingID })
         print("FishWatch chat smoke checks passed")
     }
 }

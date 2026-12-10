@@ -8,6 +8,17 @@ struct ChatError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+struct ProactiveInboxMessage: Decodable {
+    let id: UUID
+    let cursor: Int
+    let text: String
+    let atMS: Double
+
+    enum CodingKeys: String, CodingKey {
+        case id = "msg_id", cursor, text, atMS = "at_ms"
+    }
+}
+
 struct ChatClient {
     var settings: EndpointSettings
 
@@ -38,6 +49,49 @@ struct ChatClient {
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         return request
+    }
+
+    private var inboxBase: URLComponents? {
+        guard ["su", "ake"].contains(settings.model),
+              !settings.token.isEmpty,
+              var base = URLComponents(string: settings.baseURL),
+              let scheme = base.scheme?.lowercased(),
+              let host = base.host?.lowercased(), !host.isEmpty,
+              base.user == nil, base.password == nil,
+              scheme == "https" || (scheme == "http" && ["localhost", "127.0.0.1", "::1"].contains(host))
+        else { return nil }
+        base.scheme = scheme
+        base.host = host
+        if base.port == (scheme == "https" ? 443 : 80) { base.port = nil }
+        while base.percentEncodedPath.hasSuffix("/") { base.percentEncodedPath.removeLast() }
+        if !base.percentEncodedPath.hasSuffix("/v1") { base.percentEncodedPath += "/v1" }
+        base.percentEncodedPath += "/inbox"
+        base.fragment = nil
+        base.query = nil
+        return base
+    }
+
+    var inboxRouteKey: String? {
+        guard let base = inboxBase?.string else { return nil }
+        return base + "#" + settings.model
+    }
+
+    func makeInboxRequest(after: Int) -> URLRequest? {
+        guard var url = inboxBase else { return nil }
+        url.queryItems = [URLQueryItem(name: "model", value: settings.model),
+                          URLQueryItem(name: "after", value: String(max(0, after)))]
+        guard let resolved = url.url else { return nil }
+        var request = URLRequest(url: resolved, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        request.setValue("Bearer \(settings.token)", forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    func fetchInbox(after: Int) async throws -> [ProactiveInboxMessage] {
+        guard let request = makeInboxRequest(after: after) else { return [] }
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return [] }
+        struct InboxPage: Decodable { let messages: [ProactiveInboxMessage] }
+        return try JSONDecoder().decode(InboxPage.self, from: data).messages
     }
 
     func send(history: [ChatMessage], pending: ChatMessage) async throws -> String {
