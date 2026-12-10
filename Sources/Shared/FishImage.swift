@@ -50,6 +50,7 @@ struct FishImageBubble: View {
     @State private var preview: CGImage?
     @State private var failed = false
     @State private var showing = false
+    @State private var thumbnailAttempt = 0
 
     var body: some View {
         Button { showing = true } label: {
@@ -63,7 +64,10 @@ struct FishImageBubble: View {
                 }
             }
             #if os(watchOS)
-            .frame(width: 108, height: 80)
+            .aspectRatio(CGFloat(image.thumb.width) / CGFloat(max(1, image.thumb.height)), contentMode: .fit)
+            .frame(minHeight: 56, maxHeight: 132)
+            .frame(maxWidth: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
             #else
             .frame(width: 172, height: 124)
             #endif
@@ -71,7 +75,7 @@ struct FishImageBubble: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(message.text == "[图片]" ? "打开图片" : "打开图片：\(message.text)")
-        .task {
+        .task(id: thumbnailAttempt) {
             guard preview == nil else { return }
             do {
                 let picture = try await FishImageLoader.load(id: message.id, settings: settings,
@@ -81,7 +85,11 @@ struct FishImageBubble: View {
                 if !Task.isCancelled { failed = true }
             }
         }
-        .sheet(isPresented: $showing) {
+        .sheet(isPresented: $showing, onDismiss: {
+            #if os(watchOS)
+            if preview == nil && failed { thumbnailAttempt += 1 }
+            #endif
+        }) {
             FishImageDetail(id: message.id, asset: image.detail, settings: settings,
                             caption: message.text == "[图片]" ? "" : message.text, preview: preview)
         }
@@ -104,11 +112,74 @@ private struct FishImageDetail: View {
     @GestureState private var drag = CGSize.zero
     #if os(watchOS)
     @FocusState private var crownFocused: Bool
+    @State private var zoomRevision = 0
+    @State private var showsZoom = false
     #else
     @GestureState private var magnification = 1.0
     #endif
 
     var body: some View {
+        Group {
+            #if os(watchOS)
+            watchDetail
+            #else
+            phoneDetail
+            #endif
+        }
+        .task(id: attempt) {
+            do {
+                let result = try await FishImageLoader.load(id: id, settings: settings,
+                                                            asset: asset, variant: .detail)
+                if !Task.isCancelled { picture = result }
+            } catch {
+                if !Task.isCancelled { failed = true }
+            }
+        }
+    }
+
+    #if os(watchOS)
+    private var watchDetail: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            magnifier.ignoresSafeArea(.container, edges: [.horizontal, .bottom])
+        }
+        .overlay(alignment: .topTrailing) {
+            if showsZoom {
+                Text("\(Int((scale * 100).rounded()))%")
+                    .font(.footnote.monospacedDigit())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.black.opacity(0.75), in: Capsule())
+                    .padding(.trailing, 5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if failed {
+                Button("重试") { failed = false; attempt += 1 }
+                    .font(.footnote)
+                    .buttonStyle(.bordered)
+                    .padding(.bottom, 3)
+            } else if picture == nil {
+                ProgressView().controlSize(.small)
+                    .accessibilityLabel("加载清晰图片")
+                    .padding(5)
+                    .background(Color.black.opacity(0.75), in: Capsule())
+                    .padding(.bottom, 3)
+                    .allowsHitTesting(false)
+            }
+        }
+        .task(id: zoomRevision) {
+            guard zoomRevision != 0 else { return }
+            showsZoom = true
+            do {
+                try await Task.sleep(for: .milliseconds(850))
+                if !Task.isCancelled { showsZoom = false }
+            } catch { /* The next crown step restarts the timer. */ }
+        }
+    }
+    #else
+    private var phoneDetail: some View {
         VStack(spacing: 4) {
             HStack {
                 Button { dismiss() } label: {
@@ -124,37 +195,21 @@ private struct FishImageDetail: View {
                     ProgressView().controlSize(.small)
                         .accessibilityLabel("加载清晰图片")
                 } else {
-                    #if os(watchOS)
-                    Text("\(Int((scale * 100).rounded()))%").monospacedDigit()
-                        .accessibilityLabel("缩放比例")
-                    #else
                     Button(scale > 1 ? "还原" : "放大") {
                         scale = scale > 1 ? 1 : 2
                         drift = .zero
                     }
                     .buttonStyle(.plain)
-                    #endif
                 }
             }
             .font(.footnote)
             .padding(.horizontal, 6)
             magnifier
             if !caption.isEmpty { Text(caption).font(.caption2).lineLimit(2) }
-            #if os(watchOS)
-            Text("转动表冠缩放").font(.caption2).foregroundStyle(.secondary)
-            #endif
         }
         .padding(6)
-        .task(id: attempt) {
-            do {
-                let result = try await FishImageLoader.load(id: id, settings: settings,
-                                                            asset: asset, variant: .detail)
-                if !Task.isCancelled { picture = result }
-            } catch {
-                if !Task.isCancelled { failed = true }
-            }
-        }
     }
+    #endif
 
     private var magnifier: some View {
         #if os(watchOS)
@@ -165,7 +220,10 @@ private struct FishImageDetail: View {
                                   sensitivity: .medium, isContinuous: false, isHapticFeedbackEnabled: false)
             .defaultFocus($crownFocused, true)
             .onAppear { crownFocused = true }
-            .onChange(of: scale) { _, value in if value <= 1 { drift = .zero } }
+            .onChange(of: scale) { _, value in
+                if value <= 1 { drift = .zero }
+                zoomRevision &+= 1
+            }
         #else
         canvas.simultaneousGesture(
             MagnificationGesture()

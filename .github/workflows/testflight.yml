@@ -156,3 +156,11 @@ jobs:
         with:
           name: testflight-ipa
           path: build/export/FishWatch.ipa
+
+      - name: Preserve crash symbols for this TestFlight build
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fishwatch-dsym-${{ github.run_number }}
+          path: build/FishWatch.xcarchive/dSYMs/
+          if-no-files-found: warn

@@ -7,11 +7,6 @@ import UIKit
 import WatchKit
 #endif
 
-struct PushDestination: Equatable, Sendable {
-    var threadID: UUID
-    var model: String
-}
-
 @MainActor
 final class PushLink: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     static let shared = PushLink()
@@ -159,7 +154,6 @@ final class PushLink: NSObject, ObservableObject, UNUserNotificationCenterDelega
         [.banner, .sound]
     }
 
-    #if os(iOS)
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                            didReceive response: UNNotificationResponse,
                                            withCompletionHandler completionHandler: @escaping @Sendable () -> Void) {
@@ -181,15 +175,6 @@ final class PushLink: NSObject, ObservableObject, UNUserNotificationCenterDelega
             if let destination { self.destination = destination }
         }
     }
-    #elseif os(watchOS)
-    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
-                                           didReceive response: UNNotificationResponse) async {
-        guard let fields = response.notification.request.content.userInfo["fishwatch"] as? [String: String],
-              let rawID = fields["thread_id"], let id = UUID(uuidString: rawID),
-              let model = fields["model"] else { return }
-        await MainActor.run { self.destination = PushDestination(threadID: id, model: model) }
-    }
-    #endif
 }
 
 #if os(iOS)

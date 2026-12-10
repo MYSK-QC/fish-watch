@@ -16,13 +16,30 @@ private struct WatchConversationList: View {
     @State private var showPush = false
     @StateObject private var chats = WatchChats()
     @State private var path: [UUID] = []
+    @State private var notificationRefresh: UInt = 0
     @Environment(\.scenePhase) private var scenePhase
 
     private struct InboxRefresh: Equatable {
         let active: Bool
         let routes: [WatchSelection]
+        let notificationRefresh: UInt
     }
 
+    private struct PushRouteTask: Equatable {
+        let ready: Bool
+        let destination: PushDestination?
+        let routes: [PushNavigationPolicy.Route]
+    }
+
+    private var readyForPush: Bool { scenePhase == .active && !showPush }
+
+    private var pushRoutes: [PushNavigationPolicy.Route] {
+        link.conversations.compactMap { conversation in
+            guard let id = chats.pushThreadID(for: conversation) else { return nil }
+            return .init(conversationID: conversation.id,
+                         destination: PushDestination(threadID: id, model: conversation.endpoint.model))
+        }
+    }
 
     private func isSyncTarget(_ convo: WatchConversation) -> Bool {
         guard let key = ChatClient(settings: convo.endpoint.requestSettings).inboxRouteKey else { return false }
@@ -53,7 +70,7 @@ private struct WatchConversationList: View {
                 }
             }
             .toolbar {
-                ToolbarItem(placement: .automatic) {
+                ToolbarItem(placement: .topBarLeading) {
                     Button { showPush = true } label: { Image(systemName: "bell") }
                         .accessibilityLabel("消息通知")
                 }
@@ -62,47 +79,48 @@ private struct WatchConversationList: View {
                 Button("连接手表推送") { push.enable() }
                 Button("关闭", role: .cancel) {}
             } message: { Text(push.status) }
-            .onAppear { link.start(); link.requestSync() }
-            .onChange(of: push.destination, initial: true) { _, _ in openPushedConversation() }
-            .onChange(of: scenePhase, initial: true) { _, phase in
-                push.setSceneActive(phase == .active)
-            }
-            .task(id: InboxRefresh(active: scenePhase == .active, routes: link.conversations.map {
-                WatchSelection(conversationID: $0.id, name: $0.name, endpoint: $0.endpoint.requestSettings)
-            })) {
-                guard scenePhase == .active else { return }
-                guard link.conversations.contains(where: {
-                    ChatClient(settings: $0.endpoint.requestSettings).inboxRouteKey != nil
-                }) else { return }
-                while !Task.isCancelled {
-                    await chats.refreshInbox(link.conversations) { target in
-                        link.conversations.contains { $0.id == target.id && $0.endpoint == target.endpoint }
-                    }
-                    openPushedConversation()
-                    let targets = link.conversations.filter {
-                        chats.threads[$0.id]?.sharedThreadID != nil && isSyncTarget($0)
-                    }
-                    await push.sync(targets.map { $0.endpoint.requestSettings })
-                    do { try await Task.sleep(for: .seconds(25)) } catch { return }
+        }
+        .onAppear { link.start(); link.requestSync() }
+        .onChange(of: push.destination) { _, destination in
+            if destination != nil && scenePhase == .active { notificationRefresh &+= 1 }
+        }
+        .task(id: PushRouteTask(ready: readyForPush, destination: push.destination, routes: pushRoutes)) { @MainActor in
+            guard readyForPush, let destination = push.destination else { return }
+            // Let the system finish restoring the scene before changing the stack.
+            await Task.yield()
+            guard !Task.isCancelled, push.destination == destination,
+                  let id = PushNavigationPolicy.target(for: destination, routes: pushRoutes, ready: readyForPush) else { return }
+            push.destination = nil
+            if path != [id] { path = [id] }
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            push.setSceneActive(phase == .active)
+        }
+        .task(id: InboxRefresh(active: scenePhase == .active, routes: link.conversations.map {
+            WatchSelection(conversationID: $0.id, name: $0.name, endpoint: $0.endpoint.requestSettings)
+        }, notificationRefresh: notificationRefresh)) {
+            guard scenePhase == .active else { return }
+            guard link.conversations.contains(where: {
+                ChatClient(settings: $0.endpoint.requestSettings).inboxRouteKey != nil
+            }) else { return }
+            while !Task.isCancelled {
+                await chats.refreshInbox(link.conversations) { target in
+                    link.conversations.contains { $0.id == target.id && $0.endpoint == target.endpoint }
                 }
-            }
-            .onChange(of: link.conversations, initial: true) { _, conversations in
-                let ids = Set(conversations.map(\.id))
-                path.removeAll { !ids.contains($0) }
-                for conversation in conversations {
-                    chats.load(conversation)
+                let targets = link.conversations.filter {
+                    chats.threads[$0.id]?.sharedThreadID != nil && isSyncTarget($0)
                 }
+                await push.sync(targets.map { $0.endpoint.requestSettings })
+                do { try await Task.sleep(for: .seconds(25)) } catch { return }
             }
         }
-    }
-
-    private func openPushedConversation() {
-        guard let destination = push.destination,
-              let conversation = link.conversations.first(where: {
-                  chats.threads[$0.id]?.sharedThreadID == destination.threadID && $0.endpoint.model == destination.model
-              }) else { return }
-        push.destination = nil
-        path = [conversation.id]
+        .onChange(of: link.conversations, initial: true) { _, conversations in
+            let ids = Set(conversations.map(\.id))
+            path.removeAll { !ids.contains($0) }
+            for conversation in conversations {
+                chats.load(conversation)
+            }
+        }
     }
 }
 
@@ -210,8 +228,13 @@ private struct WatchChatView: View {
             if own { Spacer(minLength: 20) }
             Group {
                 if let image = message.image, image.valid {
-                    FishImageBubble(message: message, image: image, settings: conversation.endpoint.requestSettings)
-                        .id(conversation.endpoint.requestSettings)
+                    VStack(alignment: .leading, spacing: 4) {
+                        FishImageBubble(message: message, image: image, settings: conversation.endpoint.requestSettings)
+                            .id(conversation.endpoint.requestSettings)
+                        if !message.text.isEmpty && message.text != "[图片]" {
+                            Text(message.text).font(.caption2)
+                        }
+                    }
                 } else if message.voice?.valid == true {
                     VoiceMessageButton(playback: voicePlayback, message: message, settings: conversation.endpoint.requestSettings)
                 } else {

@@ -32,6 +32,13 @@ final class WatchChats: ObservableObject {
         }
     }
 
+    func pushThreadID(for conversation: WatchConversation) -> UUID? {
+        guard let thread = threads[conversation.id],
+              thread.endpoint == storedRoute(conversation.endpoint),
+              thread.localCredentialTag == credentialTag(conversation.endpoint) else { return nil }
+        return thread.sharedThreadID
+    }
+
     func refreshInbox(_ conversations: [WatchConversation], stillCurrent: @MainActor (WatchConversation) -> Bool) async {
         var seen = Set<String>()
         for conversation in conversations {

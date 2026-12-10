@@ -134,6 +134,19 @@ enum ChatFlowSmoke {
         precondition(PushRegistrationPolicy.action(permission: .undecided, active: true, hasRoute: false) == .deferUntilReady)
         precondition(PushRegistrationPolicy.action(permission: .allowed, active: true, hasRoute: true) == .register)
         precondition(PushRegistrationPolicy.action(permission: .blocked, active: true, hasRoute: true) == .blocked)
-        print("FishWatch chat smoke checks passed")
+        let watchPush = PushDestination(threadID: threadID, model: "ake")
+        let watchRoute = PushNavigationPolicy.Route(conversationID: ake.id, destination: watchPush)
+        let sameThreadWrongModel = PushNavigationPolicy.Route(
+            conversationID: su.id, destination: PushDestination(threadID: threadID, model: "su"))
+        let sameModelWrongThread = PushNavigationPolicy.Route(
+            conversationID: su.id, destination: PushDestination(threadID: UUID(), model: "ake"))
+        let ambiguousRoute = PushNavigationPolicy.Route(conversationID: su.id, destination: watchPush)
+        precondition(PushNavigationPolicy.target(for: watchPush, routes: [watchRoute], ready: false) == nil)
+        precondition(PushNavigationPolicy.target(for: nil, routes: [watchRoute], ready: true) == nil)
+        precondition(PushNavigationPolicy.target(for: watchPush, routes: [], ready: true) == nil)
+        precondition(PushNavigationPolicy.target(for: watchPush, routes: [sameThreadWrongModel, sameModelWrongThread], ready: true) == nil)
+        precondition(PushNavigationPolicy.target(for: watchPush, routes: [sameThreadWrongModel, watchRoute], ready: true) == ake.id)
+        precondition(PushNavigationPolicy.target(for: watchPush, routes: [watchRoute, ambiguousRoute], ready: true) == nil)
+        print("FishWatch chat, notification routing, and registration smoke checks passed")
     }
 }
