@@ -55,6 +55,24 @@ final class PhoneLink: NSObject, WCSessionDelegate, ObservableObject {
         #endif
     }
 
+    func session(_ session: WCSession, didReceiveMessage message: [String: Any], replyHandler: (([String: Any]) -> Void)? = nil) {
+        #if os(iOS)
+        if message["request"] as? String == "sync" {
+            flushConversations()
+            replyHandler?(["ok": true])
+        }
+        #endif
+    }
+
+    #if os(watchOS)
+    func requestSync() {
+        guard WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
+        if WCSession.default.isReachable {
+            WCSession.default.sendMessage(["request": "sync"], replyHandler: nil)
+        }
+    }
+    #endif
+
     func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
         #if os(watchOS)
         apply(applicationContext)

@@ -37,7 +37,7 @@ private struct WatchConversationList: View {
                     WatchChatView(conversation: conversation, chats: chats)
                 }
             }
-            .onAppear { link.start() }
+            .onAppear { link.start(); link.requestSync() }
             .onChange(of: link.conversations, initial: true) { _, conversations in
                 let ids = Set(conversations.map(\.id))
                 path.removeAll { !ids.contains($0) }

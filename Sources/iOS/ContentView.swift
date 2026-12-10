@@ -37,6 +37,10 @@ struct ConversationListView: View {
                     }
                 }
             }
+            .refreshable {
+                conversations = ConvoStore.load()
+                PhoneLink.shared.flushConversations()
+            }
             .navigationTitle("鱼信")
             .navigationDestination(for: UUID.self) { id in
                 if let snapshot = conversations.first(where: { $0.id == id }) {
