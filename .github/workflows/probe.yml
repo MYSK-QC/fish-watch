@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
 jobs:
   probe:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - run: ls /Applications | grep -i xcode || true
       - run: xcodebuild -version
