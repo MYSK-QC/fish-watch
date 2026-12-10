@@ -7,7 +7,7 @@ import UIKit
 import WatchKit
 #endif
 
-struct PushDestination: Equatable {
+struct PushDestination: Equatable, Sendable {
     var threadID: UUID
     var model: String
 }
@@ -111,12 +111,26 @@ final class PushLink: NSObject, ObservableObject, UNUserNotificationCenterDelega
     }
 
     #if os(iOS)
-    // Let the system activate the app, then let the active scene refresh normally.
-    // Do not change a NavigationStack from the notification launch callback.
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                            didReceive response: UNNotificationResponse,
                                            withCompletionHandler completionHandler: @escaping @Sendable () -> Void) {
-        completionHandler()
+        // Copy plain values out of the response before leaving the delegate queue.
+        let destination: PushDestination?
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+           let fields = response.notification.request.content.userInfo["fishwatch"] as? [String: String],
+           let rawID = fields["thread_id"], let id = UUID(uuidString: rawID),
+           let model = fields["model"], !model.isEmpty {
+            destination = PushDestination(threadID: id, model: model)
+        } else {
+            destination = nil
+        }
+
+        // The system's completion may perform UIKit snapshot/state restoration.
+        // Never return it from the Swift cooperative executor or the delegate queue.
+        DispatchQueue.main.async {
+            completionHandler()
+            if let destination { self.destination = destination }
+        }
     }
     #elseif os(watchOS)
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,

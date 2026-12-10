@@ -13,7 +13,9 @@ struct FishWatchApp: App {
 @MainActor
 struct ConversationListView: View {
     @ObservedObject private var push = PushLink.shared
+    @State private var path: [UUID] = []
     @State private var showPush = false
+    @State private var notificationRefresh: UInt = 0
     @State private var conversations: [Conversation] = ConvoStore.seedIfNeeded() 
     @Environment(\.scenePhase) private var scenePhase
     @State private var sendingIDs: Set<UUID> = []
@@ -22,6 +24,24 @@ struct ConversationListView: View {
     private struct SyncTask: Equatable {
         let active: Bool
         let selections: [WatchSelection]
+        let notificationRefresh: UInt
+    }
+
+    private struct PushRoute: Equatable {
+        let id: UUID
+        let destination: PushDestination
+
+        init?(_ convo: Conversation) {
+            guard let threadID = convo.sharedThreadID else { return nil }
+            id = convo.id
+            destination = PushDestination(threadID: threadID, model: convo.endpoint.model)
+        }
+    }
+
+    private struct PushRouteTask: Equatable {
+        let active: Bool
+        let destination: PushDestination?
+        let routes: [PushRoute]
     }
 
     private func isSyncTarget(_ convo: Conversation) -> Bool {
@@ -30,7 +50,7 @@ struct ConversationListView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             List {
                 ForEach(conversations) { convo in
                     NavigationLink(value: convo.id) {
@@ -82,7 +102,15 @@ struct ConversationListView: View {
             } message: {
                 Text(push.status)
             }
-            .task(id: SyncTask(active: scenePhase == .active, selections: conversations.map(WatchSelection.init))) {
+            .task(id: PushRouteTask(active: scenePhase == .active, destination: push.destination,
+                                    routes: conversations.compactMap(PushRoute.init))) { @MainActor in
+                guard scenePhase == .active, let destination = push.destination else { return }
+                await Task.yield()
+                guard !Task.isCancelled, scenePhase == .active, push.destination == destination else { return }
+                openPushedConversation(destination)
+            }
+            .task(id: SyncTask(active: scenePhase == .active, selections: conversations.map(WatchSelection.init),
+                               notificationRefresh: notificationRefresh)) {
                 guard scenePhase == .active else { return }
                 while !Task.isCancelled {
                     await refreshMessages()
@@ -96,6 +124,13 @@ struct ConversationListView: View {
                 if phase == .active { PhoneLink.shared.flushConversations(); push.start() }
             }
         }
+    }
+
+    private func openPushedConversation(_ destination: PushDestination) {
+        guard let target = conversations.compactMap(PushRoute.init).first(where: { $0.destination == destination }) else { return }
+        push.destination = nil
+        if path != [target.id] { path = [target.id] }
+        notificationRefresh &+= 1
     }
 
     private func refreshMessages() async {
