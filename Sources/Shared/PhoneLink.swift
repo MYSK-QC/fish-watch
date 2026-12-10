@@ -55,11 +55,10 @@ final class PhoneLink: NSObject, WCSessionDelegate, ObservableObject {
         #endif
     }
 
-    func session(_ session: WCSession, didReceiveMessage message: [String: Any], replyHandler: (([String: Any]) -> Void)? = nil) {
+    func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
         #if os(iOS)
         if message["request"] as? String == "sync" {
             DispatchQueue.main.async { self.flushConversations() }
-            replyHandler?(["ok": true])
         }
         #endif
     }

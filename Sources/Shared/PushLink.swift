@@ -47,7 +47,7 @@ final class PushLink: NSObject, ObservableObject, UNUserNotificationCenterDelega
             _ = try? await center.requestAuthorization(options: [.alert, .sound])
         }
         let permission = (await center.notificationSettings()).authorizationStatus
-        enabled = permission == .authorized || permission == .provisional || permission == .ephemeral
+        enabled = permission == .authorized || permission == .provisional
         guard enabled else {
             status = permission == .denied ? "通知已关闭，请在系统设置开启" : "开启通知"
             if !registered.isEmpty { await sync(routes) }
