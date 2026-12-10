@@ -129,6 +129,11 @@ enum ChatFlowSmoke {
         precondition(detail?.url?.query?.contains("variant=detail") == true)
         precondition(detail?.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic")
         precondition(ChatClient(settings: EndpointSettings(baseURL: "http://example.invalid", token: "x", model: "ake")).makeImageRequest(id: pictureID, variant: .thumb) == nil)
+        precondition(PushRegistrationPolicy.action(permission: .undecided, active: true, hasRoute: true) == .requestPermission)
+        precondition(PushRegistrationPolicy.action(permission: .undecided, active: false, hasRoute: true) == .deferUntilReady)
+        precondition(PushRegistrationPolicy.action(permission: .undecided, active: true, hasRoute: false) == .deferUntilReady)
+        precondition(PushRegistrationPolicy.action(permission: .allowed, active: true, hasRoute: true) == .register)
+        precondition(PushRegistrationPolicy.action(permission: .blocked, active: true, hasRoute: true) == .blocked)
         print("FishWatch chat smoke checks passed")
     }
 }

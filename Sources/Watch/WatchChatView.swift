@@ -64,7 +64,9 @@ private struct WatchConversationList: View {
             } message: { Text(push.status) }
             .onAppear { link.start(); link.requestSync() }
             .onChange(of: push.destination, initial: true) { _, _ in openPushedConversation() }
-            .onChange(of: scenePhase) { _, phase in if phase == .active { push.start() } }
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                push.setSceneActive(phase == .active)
+            }
             .task(id: InboxRefresh(active: scenePhase == .active, routes: link.conversations.map {
                 WatchSelection(conversationID: $0.id, name: $0.name, endpoint: $0.endpoint.requestSettings)
             })) {

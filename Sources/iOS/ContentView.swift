@@ -120,8 +120,9 @@ struct ConversationListView: View {
                 }
             }
             .onAppear { PhoneLink.shared.start() }
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active { PhoneLink.shared.flushConversations(); push.start() }
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                push.setSceneActive(phase == .active)
+                if phase == .active { PhoneLink.shared.flushConversations() }
             }
         }
     }

@@ -16,8 +16,11 @@ struct PushDestination: Equatable, Sendable {
 final class PushLink: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     static let shared = PushLink()
     @Published var destination: PushDestination?
-    @Published private(set) var status = "开启通知"
+    @Published private(set) var status = "配置对话后自动连接通知"
     private var enabled = false
+    private var sceneActive = false
+    private var authorizationTask: Task<Void, Never>?
+    private var lastDeviceAttempt: Date?
     private var token: String?
     private var routes: [EndpointSettings] = []
     private var lastAttempt: [EndpointSettings: Date] = [:]
@@ -33,26 +36,62 @@ final class PushLink: NSObject, ObservableObject, UNUserNotificationCenterDelega
 
     func start() {
         UNUserNotificationCenter.current().delegate = self
-        Task { await updateAuthorization(requestIfNeeded: false) }
     }
 
-    func enable() {
-        Task { await updateAuthorization(requestIfNeeded: true) }
+    func setSceneActive(_ active: Bool) {
+        sceneActive = active
+        if active { refreshAuthorization() }
     }
 
-    private func updateAuthorization(requestIfNeeded: Bool) async {
-        let center = UNUserNotificationCenter.current()
-        let before = await center.notificationSettings()
-        if requestIfNeeded && before.authorizationStatus == .notDetermined {
-            _ = try? await center.requestAuthorization(options: [.alert, .sound])
-        }
-        let permission = (await center.notificationSettings()).authorizationStatus
-        enabled = permission == .authorized || permission == .provisional
-        guard enabled else {
-            status = permission == .denied ? "通知已关闭，请在系统设置开启" : "开启通知"
-            if !registered.isEmpty { await sync(routes) }
+    func enable() { refreshAuthorization(manualRetry: true) }
+
+    private func refreshAuthorization(manualRetry: Bool = false) {
+        guard sceneActive, authorizationTask == nil else { return }
+        guard !routes.isEmpty else {
+            status = "配置对话后自动连接通知"
             return
         }
+        authorizationTask = Task {
+            await updateAuthorization(manualRetry: manualRetry)
+            authorizationTask = nil
+        }
+    }
+
+    private func updateAuthorization(manualRetry: Bool) async {
+        let center = UNUserNotificationCenter.current()
+        let original = (await center.notificationSettings()).authorizationStatus
+        let permission: PushPermission
+        switch original {
+        case .notDetermined: permission = .undecided
+        case .authorized, .provisional: permission = .allowed
+        default: permission = .blocked
+        }
+        let action = PushRegistrationPolicy.action(
+            permission: permission, active: sceneActive, hasRoute: !routes.isEmpty
+        )
+        if action == .deferUntilReady { return }
+        if action == .requestPermission {
+            do {
+                _ = try await center.requestAuthorization(options: [.alert, .sound])
+            } catch {
+                status = "通知权限暂未确认"
+                return
+            }
+        }
+        let current = (await center.notificationSettings()).authorizationStatus
+        enabled = current == .authorized || current == .provisional
+        guard enabled else {
+            status = current == .denied ? "通知已关闭，请在系统设置开启" : "通知权限暂未确认"
+            if !registered.isEmpty { await syncRegistrations() }
+            return
+        }
+        if token != nil {
+            if manualRetry { lastAttempt.removeAll() }
+            await syncRegistrations()
+            return
+        }
+        if !manualRetry, let lastDeviceAttempt, Date().timeIntervalSince(lastDeviceAttempt) < 60 { return }
+        lastDeviceAttempt = Date()
         status = "正在连接通知…"
         #if os(iOS)
         UIApplication.shared.registerForRemoteNotifications()
@@ -65,7 +104,7 @@ final class PushLink: NSObject, ObservableObject, UNUserNotificationCenterDelega
         let value = data.map { String(format: "%02x", $0) }.joined()
         if token != value { lastAttempt.removeAll() }
         token = value
-        Task { await sync(routes) }
+        Task { await syncRegistrations() }
     }
 
     func registrationFailed() {
@@ -73,7 +112,17 @@ final class PushLink: NSObject, ObservableObject, UNUserNotificationCenterDelega
     }
 
     func sync(_ endpoints: [EndpointSettings]) async {
-        routes = Array(Set(endpoints))
+        let wasReady = !routes.isEmpty
+        routes = Array(Set(endpoints.filter {
+            ChatClient(settings: $0).inboxRouteKey != nil
+        }))
+        if !routes.isEmpty && (!wasReady || (enabled && token == nil)) {
+            refreshAuthorization()
+        }
+        await syncRegistrations()
+    }
+
+    private func syncRegistrations() async {
         let current = routes
         #if os(iOS)
         let platform = "ios"
