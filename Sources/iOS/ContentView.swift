@@ -13,7 +13,6 @@ struct FishWatchApp: App {
 @MainActor
 struct ConversationListView: View {
     @ObservedObject private var push = PushLink.shared
-    @State private var path: [UUID] = []
     @State private var showPush = false
     @State private var conversations: [Conversation] = ConvoStore.seedIfNeeded() 
     @Environment(\.scenePhase) private var scenePhase
@@ -31,7 +30,7 @@ struct ConversationListView: View {
     }
 
     var body: some View {
-        NavigationStack(path: $path) {
+        NavigationStack {
             List {
                 ForEach(conversations) { convo in
                     NavigationLink(value: convo.id) {
@@ -83,12 +82,10 @@ struct ConversationListView: View {
             } message: {
                 Text(push.status)
             }
-            .onChange(of: push.destination, initial: true) { _, _ in openPushedConversation() }
             .task(id: SyncTask(active: scenePhase == .active, selections: conversations.map(WatchSelection.init))) {
                 guard scenePhase == .active else { return }
                 while !Task.isCancelled {
                     await refreshMessages()
-                    openPushedConversation()
                     let activeRoutes = conversations.filter { $0.sharedThreadID != nil && isSyncTarget($0) }
                     await push.sync(activeRoutes.map { $0.endpoint.requestSettings })
                     do { try await Task.sleep(for: .seconds(25)) } catch { return }
@@ -99,16 +96,6 @@ struct ConversationListView: View {
                 if phase == .active { PhoneLink.shared.flushConversations(); push.start() }
             }
         }
-    }
-
-    private func openPushedConversation() {
-        guard let destination = push.destination,
-              let convo = conversations.first(where: {
-                  $0.sharedThreadID == destination.threadID && $0.endpoint.model == destination.model
-              }) else { return }
-        push.destination = nil
-        path = [convo.id]
-        Task { await refreshMessages() }
     }
 
     private func refreshMessages() async {

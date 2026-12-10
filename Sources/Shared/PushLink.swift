@@ -110,6 +110,15 @@ final class PushLink: NSObject, ObservableObject, UNUserNotificationCenterDelega
         [.banner, .sound]
     }
 
+    #if os(iOS)
+    // Let the system activate the app, then let the active scene refresh normally.
+    // Do not change a NavigationStack from the notification launch callback.
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                           didReceive response: UNNotificationResponse,
+                                           withCompletionHandler completionHandler: @escaping @Sendable () -> Void) {
+        completionHandler()
+    }
+    #elseif os(watchOS)
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                            didReceive response: UNNotificationResponse) async {
         guard let fields = response.notification.request.content.userInfo["fishwatch"] as? [String: String],
@@ -117,6 +126,7 @@ final class PushLink: NSObject, ObservableObject, UNUserNotificationCenterDelega
               let model = fields["model"] else { return }
         await MainActor.run { self.destination = PushDestination(threadID: id, model: model) }
     }
+    #endif
 }
 
 #if os(iOS)
