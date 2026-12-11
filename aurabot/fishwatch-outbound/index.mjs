@@ -29,6 +29,52 @@ async function readClip(file) {
   } finally { await handle.close(); }
 }
 
+async function readImage(file) {
+  const ext = typeof file === 'string' ? extname(file).slice(1).toLowerCase() : '';
+  const format = ext === 'jpeg' ? 'jpg' : ext;
+  if (format !== 'jpg' && format !== 'png') return null;
+  const handle = await open(file, 'r');
+  try {
+    const st = await handle.stat();
+    if (!st.isFile() || st.size <= 0 || st.size > 4 * 1024 * 1024) return null;
+    const bytes = Buffer.alloc(st.size + 1);
+    let count = 0;
+    while (count < bytes.length) {
+      const r = await handle.read(bytes, count, bytes.length - count, count);
+      if (!r.bytesRead) break;
+      count += r.bytesRead;
+    }
+    if (count !== st.size) return null;
+    return { format, base64: bytes.subarray(0, count).toString('base64') };
+  } finally { await handle.close(); }
+}
+
+async function sendEnvelope({ fetchImpl, token, url, envelope }) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let response;
+    try {
+      response = await fetchImpl(url, {
+        method: 'POST',
+        redirect: 'error',
+        headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+        body: JSON.stringify(envelope),
+        signal: AbortSignal.timeout(10000),
+      });
+    } catch { continue; }
+    if (response.status >= 500) {
+      await response.body?.cancel().catch(() => {});
+      continue;
+    }
+    if (!response.ok) return null;
+    try {
+      const record = await response.json();
+      if (record.accepted !== true || typeof record.msg_id !== 'string') continue;
+      return record;
+    } catch {}
+  }
+  return null;
+}
+
 export function createDispatcher({ fetchImpl = fetch, getToken, remember, getVoice, onHistoryError = () => {} }) {
   return async ({ text, eventId = randomUUID() } = {}) => {
     const token = getToken();
@@ -100,7 +146,27 @@ export function setup(api) {
     remember: row => api.use('watchapi')?.rememberProactive?.(row),
     onHistoryError: () => api.log.warn('FishWatch 已收件，手表对话上下文未保存'),
   });
-  return { dispatch: deliver };
+
+  const deliverImage = createImageDispatcher({
+    getToken: () => process.env.FISHWATCH_WRITER_TOKEN,
+    remember: row => api.use('watchapi')?.rememberProactive?.(row),
+    onHistoryError: () => api.log.warn('FishWatch 已收件，手表对话上下文未保存'),
+  });
+
+  const sendTool = api.defineTool({
+    name: 'fishwatch_send',
+    description: '给主人的 FishWatch 手表发一条消息（不经过 QQ）',
+    properties: { text: { type: 'string', description: '要发的一句话，150 字以内' } },
+    required: ['text'],
+    execute: async ({ text }) => {
+      const r = await deliver({ text });
+      return r.ok ? { ok: true, message: '已发到鱼信' } : { ok: false, message: '发送失败' };
+    },
+  });
+
+  api.tool(where => (where && where.chat && where.chat.kind === 'private' ? [sendTool] : []));
+
+  return { dispatch: deliver, dispatchImage: deliverImage };
 }
 
 export default { ...def, setup };
