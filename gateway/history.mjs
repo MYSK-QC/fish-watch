@@ -45,36 +45,46 @@ export async function createHistory(config, { routes, devices, dir }) {
     ...(imageMetadata(image) ? { image: imageWire(image) } : {}),
   });
   const completed = new Map();
+  const users = new Map();
   const proactiveIds = new Set();
   const keyFor = (thread, id) => JSON.stringify([thread.id, id.toLowerCase()]);
   for (const row of rows) {
+    if (row.role === 'user') users.set(keyFor({ id: row.thread_id }, row.id), row);
     if (row.proactive) proactiveIds.add(keyFor({ id: row.thread_id }, row.id));
     if (row.reply_to) completed.set(keyFor({ id: row.thread_id }, row.reply_to), row);
   }
   let queue = Promise.resolve();
 
+  function serialize(operation) {
+    const op = queue.then(operation);
+    queue = op.catch(() => {});
+    return op;
+  }
+
+  async function saveRows(next) {
+    const temporary = file + '.' + randomUUID() + '.tmp';
+    try {
+      await writeFile(temporary, JSON.stringify(next), { mode: 0o600 });
+      await rename(temporary, file);
+    } finally {
+      await rm(temporary, { force: true });
+    }
+    rows = next;
+  }
+
   function commit(makeRows) {
-    const op = queue.then(async () => {
+    return serialize(async () => {
       const appended = makeRows();
       if (!appended.length) return [];
       const fresh = appended.map((row, offset) => ({ ...row, cursor: rows.length + offset + 1 }));
-      const next = rows.concat(fresh);
-      const temporary = file + '.' + randomUUID() + '.tmp';
-      try {
-        await writeFile(temporary, JSON.stringify(next), { mode: 0o600 });
-        await rename(temporary, file);
-      } finally {
-        await rm(temporary, { force: true });
-      }
-      rows = next;
+      await saveRows(rows.concat(fresh));
       for (const row of fresh) {
+        if (row.role === 'user') users.set(keyFor({ id: row.thread_id }, row.id), row);
         if (row.reply_to) completed.set(keyFor({ id: row.thread_id }, row.reply_to), row);
         if (row.proactive) proactiveIds.add(keyFor({ id: row.thread_id }, row.id));
       }
       return fresh;
     });
-    queue = op.catch(() => {});
-    return op;
   }
 
   function appendProactive(events) {
@@ -98,12 +108,46 @@ export async function createHistory(config, { routes, devices, dir }) {
     ]);
   }
 
-  function page(thread, device, after) {
-    const page = rows.filter(row => row.cursor > after && visible(row, thread, device)).slice(0, 41);
-    return { thread_id: thread.id, messages: page.slice(0, 40).map(wire), has_more: page.length > 40 };
+  function appendReceipt(thread, clientId, text, at) {
+    return commit(() => [{ thread_id: thread.id, model: thread.model, at_ms: at,
+      recipient_ids: [...thread.readers], id: clientId.toLowerCase(), role: 'user', text, async_send: true }]);
   }
 
-  return { byModel, byId, appendProactive, appendReply, page, visible, wire, keyFor,
+  function appendAsyncReply(thread, receipt, answer, at) {
+    return commit(() => [{ thread_id: thread.id, model: thread.model, at_ms: at,
+      recipient_ids: receipt.recipient_ids, id: randomUUID(), role: 'assistant', text: answer, reply_to: receipt.id }]);
+  }
+
+  function markAsyncFailure(thread, receipt, failure) {
+    return serialize(async () => {
+      const row = { ...receipt, async_failure: failure };
+      const next = rows.slice();
+      next[row.cursor - 1] = row;
+      await saveRows(next);
+      users.set(keyFor(thread, receipt.id), row);
+    });
+  }
+
+  function page(thread, device, after, requested = [], isActive = () => false) {
+    const page = rows.filter(row => row.cursor > after && visible(row, thread, device)).slice(0, 41);
+    const status = id => {
+      const key = keyFor(thread, id);
+      const user = users.get(key);
+      if (!user || !visible(user, thread, device)) return [];
+      const state = completed.has(key) ? 'replied' :
+        user.async_failure ?? (isActive(key) ? 'waiting' : 'unconfirmed');
+      return [{ id: user.id, state }];
+    };
+    const messages = page.slice(0, 40).map(row => ({
+      ...wire(row), ...(row.async_send ? { async_send: true } : {}),
+      ...(row.reply_to ? { reply_to: row.reply_to } : {}),
+    }));
+    return { thread_id: thread.id, messages, has_more: page.length > 40,
+      ...(requested.length ? { reply_statuses: requested.flatMap(status) } : {}) };
+  }
+
+  return { byModel, byId, appendProactive, appendReply, appendReceipt, appendAsyncReply, markAsyncFailure,
+    page, visible, wire, keyFor, user: (thread, id) => users.get(keyFor(thread, id)),
     voiceFor: (thread, id, device) => rows.find(r => r.id === id && r.proactive && visible(r, thread, device))?.voice,
     imageFor: (thread, id, device) => rows.find(r => r.id === id && r.proactive && visible(r, thread, device))?.image,
     completed: (thread, id) => completed.get(keyFor(thread, id)) };

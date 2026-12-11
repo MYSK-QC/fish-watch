@@ -87,9 +87,12 @@ function latestUserText(messages) {
   throw new HttpError(400, 'A user message with text content is required');
 }
 
-async function requestUpstream(fetchImpl, route, payload, userText) {
+async function requestUpstream(fetchImpl, route, payload, userText, budget = 300_000) {
   const upstream = new URL('http://127.0.0.1:' + route.port);
-  const options = { signal: AbortSignal.timeout(60_000), redirect: 'error' };
+  const options = { signal: AbortSignal.timeout(budget), redirect: 'error' };
+  const started = Date.now();
+  let stage = 'upstream_connection';
+  let upstreamStatus;
   const openai = route.protocol === 'openai';
   if (openai) {
     upstream.pathname = '/v1/chat/completions';
@@ -109,7 +112,10 @@ async function requestUpstream(fetchImpl, route, payload, userText) {
   }
   try {
     const result = await fetchImpl(upstream, options);
+    upstreamStatus = result.status;
+    stage = 'upstream_http';
     if (!result.ok) throw new Error();
+    stage = 'upstream_format';
     if (!openai && result.headers.get('content-type')?.startsWith('text/plain')) return await result.text();
     const body = await result.json();
     const value = openai
@@ -118,7 +124,10 @@ async function requestUpstream(fetchImpl, route, payload, userText) {
     if (typeof value !== 'string') throw new Error();
     return value;
   } catch (error) {
-    if (error.name === 'TimeoutError') throw new HttpError(504, 'Upstream timed out');
+    if (options.signal.aborted || error?.name === 'TimeoutError') stage = 'upstream_timeout';
+    console.warn('FishWatch chat', { stage, elapsed_ms: Date.now() - started, upstream_status: upstreamStatus,
+      request_id: uuid.test(payload.client_msg_id) ? payload.client_msg_id.toLowerCase() : undefined });
+    if (stage === 'upstream_timeout') throw new HttpError(504, 'Upstream timed out');
     throw new HttpError(502, 'Upstream request failed');
   }
 }
@@ -212,6 +221,8 @@ export async function createGateway(config, { fetchImpl = fetch, now = Date.now,
   }
 
   const sharedPending = new Map();
+  const asyncActive = new Map();
+  const asyncQueues = new Map();
   const toCompletion = (thread, reply) => ({
     msg_id: reply.id, at: new Date(reply.at_ms).toISOString(),
     conversation: reply.model, text: reply.text,
@@ -219,12 +230,16 @@ export async function createGateway(config, { fetchImpl = fetch, now = Date.now,
   });
   async function generateShared(thread, route, body, token) {
     if (!uuid.test(body.client_msg_id)) throw new HttpError(400, 'client_msg_id must be a UUID');
+    const key = history.keyFor(thread, body.client_msg_id);
+    // Old clients can finish a send begun by a new client without calling the bot again.
+    const active = asyncActive.get(key);
+    if (active) await active.done;
     const existing = history.completed(thread, body.client_msg_id);
     if (existing) {
       if (!history.visible(existing, thread, token.id)) throw new HttpError(409, 'Message ID already used');
       return toCompletion(thread, existing);
     }
-    const key = history.keyFor(thread, body.client_msg_id);
+    if (history.user(thread, body.client_msg_id)) throw new HttpError(409, 'Message already accepted; check history');
     let operation = sharedPending.get(key);
     if (!operation) {
       const text = latestUserText(body.messages);
@@ -238,6 +253,54 @@ export async function createGateway(config, { fetchImpl = fetch, now = Date.now,
       sharedPending.set(key, operation);
     }
     return await operation;
+  }
+
+  async function acceptShared(thread, route, body, token) {
+    const id = body.client_msg_id;
+    if (!uuid.test(id)) throw new HttpError(400, 'client_msg_id must be a UUID');
+    const key = history.keyFor(thread, id);
+    const text = latestUserText(body.messages);
+    if (!text.trim() || text.length > 16000) throw new HttpError(400, 'Invalid message text');
+    let stored = history.user(thread, id);
+    if (!stored) {
+      let active = asyncActive.get(key);
+      if (!active) {
+        const previous = asyncQueues.get(thread.id) ?? { tail: Promise.resolve(), count: 0 };
+        if (previous.count >= 8) throw new HttpError(429, 'Too many messages awaiting a reply');
+        const accepted = history.appendReceipt(thread, id, text, now()).then(([row]) => row);
+        const operation = previous.tail.then(async () => {
+          const receipt = await accepted;
+          try {
+            const answer = await requestUpstream(fetchImpl, route, body, receipt.text, 300_000);
+            if (!answer.trim() || answer.length > 32000) {
+              console.warn('FishWatch chat', { stage: 'upstream_answer', request_id: receipt.id });
+              throw new HttpError(502, 'Invalid upstream answer');
+            }
+            const [reply] = await history.appendAsyncReply(thread, receipt, answer, now());
+            if (push) void push.alert(thread, reply).catch(() => console.warn('FishWatch reply push failed'));
+          } catch (error) {
+            // Transport/commit failures may have reached the bot. Never dispatch again automatically.
+            const status = error instanceof HttpError && error.status === 502 ? 'failed' : 'unconfirmed';
+            await history.markAsyncFailure(thread, receipt, status);
+          }
+        });
+        const done = operation.catch(() => console.warn('FishWatch async chat persistence failed', { request_id: id.toLowerCase() }))
+          .finally(() => {
+            asyncActive.delete(key);
+            const current = asyncQueues.get(thread.id);
+            if (current?.count === 1) asyncQueues.delete(thread.id);
+            else if (current) current.count--;
+          });
+        active = { accepted, done };
+        asyncActive.set(key, active);
+        asyncQueues.set(thread.id, { tail: done, count: previous.count + 1 });
+      }
+      stored = await active.accepted;
+    }
+    if (!history.visible(stored, thread, token.id) || stored.text !== text) {
+      throw new HttpError(409, 'Message ID already used');
+    }
+    return { thread_id: thread.id, message_id: stored.id, at_ms: stored.at_ms };
   }
 
   const readWindows = new Map();
@@ -278,6 +341,10 @@ export async function createGateway(config, { fetchImpl = fetch, now = Date.now,
           if (thread && body.fishwatch_sync === true) {
             const legacy = completed.get(keyFor(token.id, body.client_msg_id));
             if (legacy?.conversation === route.id) return sendCompletion(response, legacy, body.stream === true);
+            if (request.headers.prefer === 'respond-async' && body.stream !== true &&
+                !sharedPending.has(history.keyFor(thread, body.client_msg_id))) {
+              return json(response, 202, await acceptShared(thread, route, body, token));
+            }
             return sendCompletion(response, await generateShared(thread, route, body, token), body.stream === true);
           }
           const key = keyFor(token.id, body.client_msg_id);
@@ -336,7 +403,11 @@ export async function createGateway(config, { fetchImpl = fetch, now = Date.now,
           }
           const requested = url.searchParams.get('thread');
           if (requested && requested.toLowerCase() !== thread.id) throw new HttpError(409, 'Conversation changed');
-          return json(response, 200, history.page(thread, token.id, Number(raw)));
+          const replyIDs = [...new Set(url.searchParams.getAll('awaiting').map(id => id.toLowerCase()))];
+          if (replyIDs.length > 24 || !replyIDs.every(id => uuid.test(id))) {
+            throw new HttpError(400, 'Invalid reply status request');
+          }
+          return json(response, 200, history.page(thread, token.id, Number(raw), replyIDs, key => asyncActive.has(key)));
         }
         case 'POST /v1/push-registration': {
           if (!push) throw new HttpError(404, 'Push is not configured');
