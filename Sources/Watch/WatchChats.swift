@@ -32,6 +32,13 @@ final class WatchChats: ObservableObject {
         }
     }
 
+    func pushThreadID(for conversation: WatchConversation) -> UUID? {
+        guard let thread = threads[conversation.id],
+              thread.endpoint == storedRoute(conversation.endpoint),
+              thread.localCredentialTag == credentialTag(conversation.endpoint) else { return nil }
+        return thread.sharedThreadID
+    }
+
     func refreshInbox(_ conversations: [WatchConversation], stillCurrent: @MainActor (WatchConversation) -> Bool) async {
         var seen = Set<String>()
         for conversation in conversations {
@@ -45,7 +52,8 @@ final class WatchChats: ObservableObject {
             do {
                 for _ in 0..<5 {
                     guard !Task.isCancelled else { return }
-                    let page = try await client.fetchHistory(after: cursor, threadID: threadID)
+                    let page = try await client.fetchHistory(after: cursor, threadID: threadID,
+                                                              awaiting: before.awaitingReplyIDs ?? [])
                     let legacy = page == nil && threadID == nil
                         ? try await client.fetchInbox(after: before.inboxCursor ?? 0) : []
                     guard !Task.isCancelled, stillCurrent(conversation),
@@ -86,11 +94,17 @@ final class WatchChats: ObservableObject {
         defer { sending.remove(id) }
 
         do {
-            let reply = try await ChatClient(settings: settings).send(history: thread.messages, pending: pending,
-                                                                  sync: sync, threadID: thread.sharedThreadID)
+            let result = try await ChatClient(settings: settings).submit(history: thread.messages, pending: pending,
+                                                                      sync: sync, threadID: thread.sharedThreadID)
             if var latest = threads[id], latest.endpoint == storedRoute(conversation.endpoint),
-               latest.localCredentialTag == thread.localCredentialTag,
-               latest.complete(pending.id, result: reply) { save(latest) }
+               latest.localCredentialTag == thread.localCredentialTag {
+                switch result {
+                case .accepted(let receipt):
+                    if latest.accept(receipt) { save(latest) }
+                case .completed(let reply):
+                    if latest.complete(pending.id, result: reply) { save(latest) }
+                }
+            }
         } catch {
             if threads[id]?.endpoint == storedRoute(conversation.endpoint),
                threads[id]?.localCredentialTag == thread.localCredentialTag,

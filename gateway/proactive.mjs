@@ -103,7 +103,7 @@ export async function createProactiveInbox(config, { routes, devices, dir, now, 
     if (!/^\d{1,16}$/.test(raw) || !Number.isSafeInteger(after)) return send(res, 400, { error: 'Invalid inbox cursor' });
     const visible = rows.filter(r => r.model === model && r.recipient_ids.includes(device.id));
     const candidates = visible.filter(r => r.cursor > after).slice(0, 50);
-    const messages = candidates.map(({ msg_id, cursor, text, at_ms, voice, image }) => ({ msg_id, cursor, text, at_ms, ...(voice ? { voice } : {}), ...(image ? { image } : {}) }));
+    const messages = candidates.map(({ msg_id, cursor, text, at_ms }) => ({ msg_id, cursor, text, at_ms }));
     return send(res, 200, { messages });
   }
   const receiver = createServer(async (req, res) => {
