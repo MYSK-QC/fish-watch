@@ -10,7 +10,9 @@ permissions:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/build/fishwatch-personal-29'
+    if: >-
+      github.ref == 'refs/heads/build/fishwatch-personal-29' &&
+      contains(github.event.head_commit.message, '[approved:personal-testflight-29]')
     runs-on: macos-26-intel
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
@@ -153,3 +155,87 @@ jobs:
           path: build/FishWatch.xcarchive/dSYMs/
           if-no-files-found: warn
           retention-days: 7
+
+      - name: Verify the internal TestFlight audience
+        env:
+          ASC_APP_ID: "6845289555"
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, subprocess, time, urllib.error, urllib.parse, urllib.request
+          from pathlib import Path
+
+          def b64(value):
+              return base64.urlsafe_b64encode(value).rstrip(b"=")
+          def obj(value):
+              return b64(json.dumps(value, separators=(",", ":")).encode())
+
+          key_id, issuer = os.environ["KEY_ID"], os.environ["ISSUER_ID"]
+          key = Path.home() / ".appstoreconnect" / "private_keys" / ("AuthKey_" + key_id + ".p8")
+          now = int(time.time())
+          message = obj({"alg":"ES256","kid":key_id,"typ":"JWT"}) + b"." + obj(
+              {"iss":issuer,"iat":now,"exp":now + 180,"aud":"appstoreconnect-v1"})
+          der = subprocess.run(["openssl","dgst","-sha256","-sign",str(key)],input=message,
+                               check=True, stdout=subprocess.PIPE).stdout
+          assert len(der) >= 8 and der[0] == 48 and der[1] == len(der)-2 and der[2] == 2
+          end_r = 4 + der[3]
+          assert der[end_r] == 2 and end_r + 2 + der[end_r + 1] == len(der)
+          raw = b"".join(int.from_bytes(part, "big").to_bytes(32, "big")
+                         for part in (der[4:end_r],der[end_r+2:]))
+          jwt = (message + b"." + b64(raw)).decode()
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          opener = urllib.request.build_opener(NoRedirect())
+          def get(path, query=None):
+              url = urllib.parse.urljoin("https://api.appstoreconnect.apple.com",path)
+              if urllib.parse.urlparse(url).netloc != "api.appstoreconnect.apple.com":
+                  raise SystemExit("Unexpected App Store Connect response link")
+              if query:
+                  url += "?" + urllib.parse.urlencode(query)
+              req = urllib.request.Request(url, headers={"Authorization":"Bearer " + jwt})
+              try:
+                  with opener.open(req, timeout=20) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as e:
+                  raise SystemExit("App Store Connect audience check failed: HTTP " + str(e.code))
+          def data(path, query):
+              while path:
+                  result = get(path, query)
+                  yield from result.get("data", [])
+                  path = result.get("links",{}).get("next")
+                  query = None
+
+          app_id = os.environ["ASC_APP_ID"]
+          app = get("/v1/apps/" + app_id, {"fields[apps]":"bundleId"})["data"]
+          if app["attributes"]["bundleId"] != "com.mysk.fishwatch":
+              raise SystemExit("Wrong App Store Connect app; no upload")
+          if any(data("/v1/builds", {"filter[app]":app_id,
+                                    "filter[version]":os.environ["BUILD_NUMBER"], "limit":"2"})):
+              raise SystemExit("This build number already exists; no upload")
+          tester_ids = set()
+          for group in data("/v1/apps/" + app_id + "/betaGroups",
+                            {"fields[betaGroups]":"isInternalGroup,hasAccessToAllBuilds","limit":"200"}):
+              attrs = group["attributes"]
+              if not attrs.get("isInternalGroup"):
+                  continue
+              path = "/v1/betaGroups/" + group["id"] + "/relationships/betaTesters"
+              tester_ids.update(x["id"] for x in data(path, {"limit":"200"}))
+              if len(tester_ids) > 1:
+                  raise SystemExit("More than one existing internal tester; pause this owner-only upload")
+          print("Confirmed FishWatch and at most one existing internal tester; no audience changes.")
+          PY
+
+      - name: Upload as TestFlight Internal Only
+        run: |
+          cp ExportOptions.plist ExportUploadOptions.plist
+          /usr/libexec/PlistBuddy -c 'Set :destination upload' ExportUploadOptions.plist
+          test "$(/usr/libexec/PlistBuddy -c 'Print :testFlightInternalTestingOnly' ExportUploadOptions.plist)" = true
+          xcodebuild -exportArchive \
+            -archivePath build/FishWatch.xcarchive \
+            -exportPath build/upload \
+            -exportOptionsPlist ExportUploadOptions.plist \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8" \
+            -authenticationKeyID "$KEY_ID" \
+            -authenticationKeyIssuerID "$ISSUER_ID"
