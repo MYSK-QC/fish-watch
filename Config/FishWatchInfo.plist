@@ -4,5 +4,7 @@
 <dict>
     <key>FishWatchPersonalGatewayURL</key>
     <string>$(FISHWATCH_PERSONAL_GATEWAY_URL)</string>
+    <key>FishWatchPersonalPairingEnabled</key>
+    <string>$(FISHWATCH_ENABLE_PAIRING)</string>
 </dict>
 </plist>

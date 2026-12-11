@@ -16,9 +16,11 @@ struct PersonalBot: Decodable, Equatable {
 
 struct PersonalGateway {
     static let bundleKey = "FishWatchPersonalGatewayURL"
+    static let pairingBundleKey = "FishWatchPersonalPairingEnabled"
     let baseURL: URL
+    let pairingEnabled: Bool
 
-    init?(_ raw: String) {
+    init?(_ raw: String, pairingEnabled: Bool = false) {
         guard var parts = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
               parts.scheme?.lowercased() == "https",
               let host = parts.host?.lowercased(), !host.isEmpty,
@@ -33,11 +35,13 @@ struct PersonalGateway {
         if !parts.percentEncodedPath.hasSuffix("/v1") { parts.percentEncodedPath += "/v1" }
         guard let url = parts.url else { return nil }
         baseURL = url
+        self.pairingEnabled = pairingEnabled
     }
 
     static var configured: PersonalGateway? {
         guard let value = Bundle.main.object(forInfoDictionaryKey: bundleKey) as? String else { return nil }
-        return PersonalGateway(value)
+        let enabled = (Bundle.main.object(forInfoDictionaryKey: pairingBundleKey) as? String) == "YES"
+        return PersonalGateway(value, pairingEnabled: enabled)
     }
 
     private static func input(_ raw: String, count: ClosedRange<Int>, extra: String) -> String? {
@@ -103,6 +107,7 @@ struct PersonalGateway {
     }
 
     func pair(code: String) async throws -> String {
+        guard pairingEnabled else { throw ChatError(message: "这个版本未启用配对，请使用已有令牌。") }
         let req = try pairingRequest(code: code)
         let (data, response) = try await PersonalGatewayTransport.session.data(for: req)
         return try Self.decodePairing(data, status: (response as? HTTPURLResponse)?.statusCode ?? 0)
@@ -116,7 +121,7 @@ struct PersonalGateway {
                   bot.label.count <= 80, !bot.label.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
             else { throw ChatError(message: "网关返回的机器人资料无效。") }
             return bot
-        case 401, 403: throw ChatError(message: "网关令牌无效，请重新配对或更换令牌。")
+        case 401, 403: throw ChatError(message: "网关令牌无效，请更换令牌。")
         case 404: throw ChatError(message: "没找到这个机器人，或网关还未开通 ID 查找。")
         case 429: throw ChatError(message: "查找太频繁，请稍后再试。")
         default: throw ChatError(message: "暂时无法查找机器人，请稍后再试。")

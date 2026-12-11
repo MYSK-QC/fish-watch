@@ -6,6 +6,8 @@ import FoundationNetworking
 enum PersonalOnboardingSmoke {
     static func run() throws {
         let base = PersonalGateway("https://EXAMPLE.test:443/prefix/v1/")!
+        precondition(!base.pairingEnabled)
+        precondition(PersonalGateway("https://example.test", pairingEnabled: true)?.pairingEnabled == true)
         precondition(base.baseURL.absoluteString == "https://example.test/prefix/v1")
         precondition(PersonalGateway("https://example.test/prefix")?.baseURL == base.baseURL)
         for invalid in ["", "$(FISHWATCH_PERSONAL_GATEWAY_URL)", "http://example.test",

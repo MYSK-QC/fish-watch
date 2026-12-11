@@ -92,16 +92,18 @@ struct PersonalAddBotView: View {
                     }
                 }
                 Section("网关连接") {
-                    DisclosureGroup(token == nil ? "首次连接" : "重新配对或更换令牌", isExpanded: $showCredentials) {
-                        SecureField("一次性配对码", text: $code)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        Button("配对") {
-                            guard let code = PersonalGateway.pairingCode(code) else { return }
-                            invalidateLookup()
-                            work = .pair(code)
+                    DisclosureGroup(token == nil ? "首次连接" : "更换连接凭据", isExpanded: $showCredentials) {
+                        if gateway.pairingEnabled {
+                            SecureField("一次性配对码", text: $code)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            Button("配对") {
+                                guard let code = PersonalGateway.pairingCode(code) else { return }
+                                invalidateLookup()
+                                work = .pair(code)
+                            }
+                            .disabled(PersonalGateway.pairingCode(code) == nil)
                         }
-                        .disabled(PersonalGateway.pairingCode(code) == nil)
-                        SecureField("已有令牌（可选）", text: $overrideToken)
+                        SecureField("已有令牌", text: $overrideToken)
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
                             .onChange(of: overrideToken) { _, _ in invalidateLookup() }
                     }
@@ -133,7 +135,7 @@ struct PersonalAddBotView: View {
         invalidateLookup()
         guard let activeToken else {
             showCredentials = true
-            errorText = "请先配对，或输入已有令牌。"
+            errorText = gateway.pairingEnabled ? "请先配对，或输入已有令牌。" : "首次连接请输入已有令牌。"
             return
         }
         work = .lookup(id: id, token: activeToken)

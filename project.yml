@@ -23,6 +23,7 @@ targets:
         INFOPLIST_FILE: Config/FishWatchInfo.plist
         INFOPLIST_EXPAND_BUILD_SETTINGS: YES
         FISHWATCH_PERSONAL_GATEWAY_URL: ""
+        FISHWATCH_ENABLE_PAIRING: "NO"
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

@@ -50,6 +50,7 @@ jobs:
           test -d build/FishWatch.xcarchive
           if [[ "$GITHUB_REF" == "refs/heads/review/fishwatch-personal-onboarding" ]]; then
             test "$(/usr/libexec/PlistBuddy -c 'Print :FishWatchPersonalGatewayURL' build/FishWatch.xcarchive/Products/Applications/FishWatch.app/Info.plist)" = 'https://example.invalid/v1'
+            test "$(/usr/libexec/PlistBuddy -c 'Print :FishWatchPersonalPairingEnabled' build/FishWatch.xcarchive/Products/Applications/FishWatch.app/Info.plist)" = 'NO'
           fi
 
       - name: Pack unsigned IPA
