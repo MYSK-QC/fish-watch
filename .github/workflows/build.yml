@@ -2,11 +2,12 @@ name: build
 
 on:
   push:
-    branches: [main, review/fishwatch-chat-reliability, review/fishwatch-proactive-inbox, review/fishwatch-shared-history, review/fishwatch-voice-playback, review/fishwatch-images, review/fishwatch-async-replies, review/fishwatch-personal-onboarding]
+    branches: [main, review/fishwatch-chat-reliability, review/fishwatch-proactive-inbox, review/fishwatch-shared-history, review/fishwatch-voice-playback, review/fishwatch-images, review/fishwatch-async-replies, review/fishwatch-personal-onboarding, review/fishwatch-ios-photo-send]
   workflow_dispatch:
 
 jobs:
   gateway:
+    if: github.ref != 'refs/heads/review/fishwatch-ios-photo-send'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

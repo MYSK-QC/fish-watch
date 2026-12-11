@@ -35,6 +35,8 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var at: Date
     var voice: VoiceAttachment?
     var image: ImageAttachment?
+    // Only set for a locally staged photo (empty string means no caption).
+    var outgoingPhotoCaption: String? = nil
 
     init(role: Role, text: String, at: Date = Date(), id: UUID = UUID(), voice: VoiceAttachment? = nil, image: ImageAttachment? = nil) {
         self.id = id
@@ -42,7 +44,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         self.text = text
         self.at = at
         self.voice = voice?.valid == true ? voice : nil
-        self.image = image?.valid == true && role == .assistant ? image : nil
+        self.image = image?.valid == true ? image : nil
     }
 }
 

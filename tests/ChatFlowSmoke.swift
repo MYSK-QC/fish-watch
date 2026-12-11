@@ -56,6 +56,7 @@ enum ChatFlowSmoke {
     }
 
     static func main() throws {
+        try PhotoSendSmoke.run()
         try PersonalOnboardingSmoke.run()
         try asyncSendReceipt()
         let suite = "fishwatch-smoke-" + UUID().uuidString

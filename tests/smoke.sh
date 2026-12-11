@@ -4,11 +4,16 @@ cd "$(dirname "$0")/.."
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 swiftc Sources/Shared/Models.swift Sources/Shared/Conversation.swift Sources/Shared/ChatClient.swift Sources/Shared/PushRegistrationPolicy.swift Sources/Shared/PushNavigationPolicy.swift \
-    Sources/Shared/PersonalGateway.swift tests/PersonalOnboardingSmoke.swift tests/ChatFlowSmoke.swift -o "$tmp/fishwatch-smoke"
+    Sources/Shared/PersonalGateway.swift Sources/Shared/OutgoingPhoto.swift Sources/iOS/PhotoOutbox.swift \
+    tests/PersonalOnboardingSmoke.swift tests/PhotoSendSmoke.swift tests/ChatFlowSmoke.swift -o "$tmp/fishwatch-smoke"
 "$tmp/fishwatch-smoke"
 
 if [[ "$(uname -s)" == Darwin ]]; then
     swiftc Sources/Shared/Models.swift Sources/Shared/FishImageCodec.swift \
         tests/ImageDecodeSmoke.swift -o "$tmp/fishwatch-image-smoke"
     "$tmp/fishwatch-image-smoke"
+    swiftc Sources/Shared/Models.swift Sources/Shared/Conversation.swift Sources/Shared/ChatClient.swift \
+        Sources/Shared/OutgoingPhoto.swift Sources/iOS/PhotoPreparation.swift tests/PhotoPreparationSmoke.swift \
+        -o "$tmp/fishwatch-photo-preparation"
+    "$tmp/fishwatch-photo-preparation"
 fi
