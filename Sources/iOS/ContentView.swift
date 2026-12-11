@@ -58,68 +58,9 @@ struct ConversationListView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            List {
-                ForEach(conversations) { convo in
-                    NavigationLink(value: convo.id) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(convo.name).font(.headline)
-                            Text(syncErrors[convo.id] ?? convo.subtitle)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-                .onDelete { indexSet in
-                    conversations.remove(atOffsets: indexSet)
-                    save()
-                    if let selectedID = WatchSelection.load().conversationID,
-                       !conversations.contains(where: { $0.id == selectedID }) {
-                        PhoneLink.shared.publish(.none)
-                    }
-                }
-            }
-            .refreshable {
-                await refreshMessages()
-                PhoneLink.shared.flushConversations()
-            }
-            .navigationTitle("鱼信")
-            .navigationDestination(for: UUID.self) { id in
-                if let snapshot = conversations.first(where: { $0.id == id }) {
-                    ChatView(convo: binding(for: snapshot), sendingIDs: $sendingIDs, syncEnabled: isSyncTarget(snapshot))
-                }
-            }
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { showPush = true } label: { Image(systemName: "bell") }
-                        .accessibilityLabel("消息通知")
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        if personalGateway != nil {
-                            showAddBot = true
-                        } else {
-                            addManualConversation()
-                        }
-                    } label: {
-                        Image(systemName: "plus")
-                    }
-                    .accessibilityLabel(personalGateway == nil ? "新建对话" : "添加机器人")
-                }
-            }
-            .sheet(isPresented: $showAddBot) {
-                if let gateway = personalGateway {
-                    let token = PersonalGatewayCredential.read(for: gateway)
-                        ?? gateway.previouslyUsedToken(in: conversations, legacy: EndpointSettings.load())
-                    PersonalAddBotView(gateway: gateway, savedToken: token) { bot, token in
-                        openBot(bot, gateway: gateway, token: token)
-                        showAddBot = false
-                    } manualSetup: {
-                        addManualConversation()
-                        showAddBot = false
-                    }
-                }
-            }
+            conversationList
+                .toolbar { listToolbar }
+                .sheet(isPresented: $showAddBot) { addBotSheet }
             .alert("消息通知", isPresented: $showPush) {
                 Button("连接系统通知") { push.enable() }
                 Button("关闭", role: .cancel) {}
@@ -148,6 +89,80 @@ struct ConversationListView: View {
                 push.setSceneActive(phase == .active)
                 if phase == .active { PhoneLink.shared.flushConversations() }
             }
+        }
+    }
+
+    private var conversationList: some View {
+        List {
+            ForEach(conversations) { convo in
+                NavigationLink(value: convo.id) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(convo.name).font(.headline)
+                        Text(syncErrors[convo.id] ?? convo.subtitle)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .onDelete(perform: deleteConversations)
+        }
+        .refreshable {
+            await refreshMessages()
+            PhoneLink.shared.flushConversations()
+        }
+        .navigationTitle("鱼信")
+        .navigationDestination(for: UUID.self) { id in
+            if let snapshot = conversations.first(where: { $0.id == id }) {
+                ChatView(convo: binding(for: snapshot), sendingIDs: $sendingIDs, syncEnabled: isSyncTarget(snapshot))
+            }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var listToolbar: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            Button { showPush = true } label: { Image(systemName: "bell") }
+                .accessibilityLabel("消息通知")
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            Button(action: beginAdding) { Image(systemName: "plus") }
+                .accessibilityLabel(Text(personalGateway == nil ? "新建对话" : "添加机器人"))
+        }
+    }
+
+    @ViewBuilder
+    private var addBotSheet: some View {
+        if let gateway = personalGateway {
+            PersonalAddBotView(gateway: gateway, savedToken: savedToken(for: gateway), openBot: { bot, token in
+                openBot(bot, gateway: gateway, token: token)
+                showAddBot = false
+            }, manualSetup: {
+                addManualConversation()
+                showAddBot = false
+            })
+        }
+    }
+
+    private func savedToken(for gateway: PersonalGateway) -> String? {
+        PersonalGatewayCredential.read(for: gateway)
+            ?? gateway.previouslyUsedToken(in: conversations, legacy: EndpointSettings.load())
+    }
+
+    private func beginAdding() {
+        if personalGateway != nil {
+            showAddBot = true
+        } else {
+            addManualConversation()
+        }
+    }
+
+    private func deleteConversations(_ indexSet: IndexSet) {
+        conversations.remove(atOffsets: indexSet)
+        save()
+        if let selectedID = WatchSelection.load().conversationID,
+           !conversations.contains(where: { $0.id == selectedID }) {
+            PhoneLink.shared.publish(.none)
         }
     }
 
