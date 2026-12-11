@@ -119,7 +119,7 @@ final class WatchChats: ObservableObject {
     private func storedRoute(_ endpoint: ConvoEndpoint) -> ConvoEndpoint {
         // Keep only the destination, never duplicate the bearer in history.
         ConvoEndpoint(baseURL: endpoint.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
-                      token: "", model: endpoint.model)
+                      token: "", model: endpoint.model, directorySharedHistory: endpoint.directorySharedHistory)
     }
 
     private func save(_ thread: Conversation) {

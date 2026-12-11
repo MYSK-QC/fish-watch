@@ -15,8 +15,12 @@ struct ConversationListView: View {
     @ObservedObject private var push = PushLink.shared
     @State private var path: [UUID] = []
     @State private var showPush = false
+    @State private var showAddBot = false
+    private let personalGateway = PersonalGateway.configured
     @State private var notificationRefresh: UInt = 0
-    @State private var conversations: [Conversation] = ConvoStore.seedIfNeeded() 
+    @State private var conversations: [Conversation] = ConvoStore.seedIfNeeded(
+        seedPlaceholders: PersonalGateway.configured == nil
+    )
     @Environment(\.scenePhase) private var scenePhase
     @State private var sendingIDs: Set<UUID> = []
     @State private var syncErrors: [UUID: String] = [:]
@@ -92,10 +96,27 @@ struct ConversationListView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        conversations.append(Conversation(name: "新对话"))
-                        save()
+                        if personalGateway != nil {
+                            showAddBot = true
+                        } else {
+                            addManualConversation()
+                        }
                     } label: {
                         Image(systemName: "plus")
+                    }
+                    .accessibilityLabel(personalGateway == nil ? "新建对话" : "添加机器人")
+                }
+            }
+            .sheet(isPresented: $showAddBot) {
+                if let gateway = personalGateway {
+                    let token = PersonalGatewayCredential.read(for: gateway)
+                        ?? gateway.previouslyUsedToken(in: conversations, legacy: EndpointSettings.load())
+                    PersonalAddBotView(gateway: gateway, savedToken: token) { bot, token in
+                        openBot(bot, gateway: gateway, token: token)
+                        showAddBot = false
+                    } manualSetup: {
+                        addManualConversation()
+                        showAddBot = false
                     }
                 }
             }
@@ -128,6 +149,22 @@ struct ConversationListView: View {
                 if phase == .active { PhoneLink.shared.flushConversations() }
             }
         }
+    }
+
+    private func addManualConversation() {
+        conversations.append(Conversation(name: "新对话"))
+        save()
+    }
+
+    private func openBot(_ bot: PersonalBot, gateway: PersonalGateway, token: String) {
+        if let existing = gateway.existingConversation(for: bot, in: conversations) {
+            path = [existing.id]
+            return
+        }
+        let conversation = gateway.conversation(for: bot, token: token)
+        conversations.append(conversation)
+        save() // Existing iPhone-to-Watch conversation configuration sync.
+        path = [conversation.id]
     }
 
     private func openPushedConversation(_ destination: PushDestination) {
@@ -368,10 +405,12 @@ struct ConversationSettingsView: View {
                 Button("保存并返回") {
                     convo.name = name.isEmpty ? convo.name : name
                     if convo.canChangeEndpoint {
-                        convo.endpoint.baseURL = base.trimmingCharacters(in: .whitespacesAndNewlines)
-                        convo.endpoint.token = token
+                        let newBase = base.trimmingCharacters(in: .whitespacesAndNewlines)
                         let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmedModel.isEmpty { convo.endpoint.model = trimmedModel }
+                        let newModel = trimmedModel.isEmpty ? convo.endpoint.model : trimmedModel
+                        if newBase != convo.endpoint.baseURL || token != convo.endpoint.token || newModel != convo.endpoint.model {
+                            convo.endpoint = ConvoEndpoint(baseURL: newBase, token: token, model: newModel)
+                        }
                     }
                     dismiss()
                 }

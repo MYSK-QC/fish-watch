@@ -50,6 +50,7 @@ struct EndpointSettings: Codable, Hashable {
     var baseURL: String = ""
     var token: String = ""
     var model: String = "ake"
+    var directorySharedHistory: Bool? = nil
 
     var isReady: Bool { !baseURL.isEmpty }
 

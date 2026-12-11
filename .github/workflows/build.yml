@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main, review/fishwatch-chat-reliability, review/fishwatch-proactive-inbox, review/fishwatch-shared-history, review/fishwatch-voice-playback, review/fishwatch-images, review/fishwatch-async-replies]
+    branches: [main, review/fishwatch-chat-reliability, review/fishwatch-proactive-inbox, review/fishwatch-shared-history, review/fishwatch-voice-playback, review/fishwatch-images, review/fishwatch-async-replies, review/fishwatch-personal-onboarding]
   workflow_dispatch:
 
 jobs:
@@ -35,6 +35,10 @@ jobs:
       - name: Build unsigned archive
         run: |
           set -o pipefail
+          args=()
+          if [[ "$GITHUB_REF" == "refs/heads/review/fishwatch-personal-onboarding" ]]; then
+            args+=("FISHWATCH_PERSONAL_GATEWAY_URL=https://example.invalid/v1")
+          fi
           xcodebuild \
             -project FishWatch.xcodeproj \
             -scheme FishWatch \
@@ -42,8 +46,11 @@ jobs:
             -destination 'generic/platform=iOS' \
             -archivePath build/FishWatch.xcarchive \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            archive
+            "${args[@]}" archive
           test -d build/FishWatch.xcarchive
+          if [[ "$GITHUB_REF" == "refs/heads/review/fishwatch-personal-onboarding" ]]; then
+            test "$(/usr/libexec/PlistBuddy -c 'Print :FishWatchPersonalGatewayURL' build/FishWatch.xcarchive/Products/Applications/FishWatch.app/Info.plist)" = 'https://example.invalid/v1'
+          fi
 
       - name: Pack unsigned IPA
         run: |

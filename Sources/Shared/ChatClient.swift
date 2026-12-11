@@ -117,7 +117,7 @@ struct ChatClient {
     }
 
     private var inboxBase: URLComponents? {
-        guard ["su", "ake", "lead"].contains(settings.model),
+        guard ["su", "ake", "lead"].contains(settings.model) || settings.directorySharedHistory == true,
               !settings.token.isEmpty,
               var base = URLComponents(string: settings.baseURL),
               let scheme = base.scheme?.lowercased(),

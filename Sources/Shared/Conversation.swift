@@ -4,6 +4,7 @@ struct ConvoEndpoint: Codable, Equatable {
     var baseURL: String = ""
     var token: String = ""
     var model: String = "ake"
+    var directorySharedHistory: Bool? = nil
 }
 
 struct Conversation: Identifiable, Codable, Equatable {
@@ -166,7 +167,8 @@ struct Conversation: Identifiable, Codable, Equatable {
 
 extension ConvoEndpoint {
     var requestSettings: EndpointSettings {
-        EndpointSettings(baseURL: baseURL, token: token, model: model)
+        EndpointSettings(baseURL: baseURL, token: token, model: model,
+                         directorySharedHistory: directorySharedHistory)
     }
 }
 
@@ -229,10 +231,11 @@ enum ConvoStore {
         #endif
     }
 
-    static func seedIfNeeded(from defaults: UserDefaults = .standard) -> [Conversation] {
+    static func seedIfNeeded(from defaults: UserDefaults = .standard, seedPlaceholders: Bool = true) -> [Conversation] {
         let existing = load(from: defaults)
         if !existing.isEmpty { return existing }
         let old = EndpointSettings.load(from: defaults)
+        if !seedPlaceholders && old.baseURL.isEmpty { return [] }
         let base = old.baseURL.isEmpty ? "" : old.baseURL
         let seeded = [
             Conversation(name: "溯", endpoint: ConvoEndpoint(baseURL: base, token: old.token, model: "su")),
