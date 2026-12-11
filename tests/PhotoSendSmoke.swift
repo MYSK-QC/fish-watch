@@ -46,6 +46,12 @@ enum PhotoSendSmoke {
         precondition(body["model"] as? String == "ake" && body["caption"] as? String == "试图" && body["messages"] == nil)
         let image = body["image"] as! [String: String]
         precondition(image == ["mime_type": "image/jpeg", "data_base64": jpeg.base64EncodedString()])
+        // Base64 slashes must not double the payload size at the configured byte limit.
+        var slashHeavy = Data([0xff, 0xd8])
+        slashHeavy.append(Data(repeating: 0xff, count: OutgoingPhoto.maxBytes - 4))
+        slashHeavy.append(contentsOf: [0xff, 0xd9])
+        let maxRequest = try client.makeOutgoingPhotoRequest(pending: staged, jpeg: slashHeavy, threadID: thread)
+        precondition(maxRequest.httpBody!.count < 1_100_000)
         precondition((try? client.makeOutgoingPhotoRequest(pending: staged, jpeg: Data([1, 2]), threadID: thread)) == nil)
         precondition((try? client.makeOutgoingPhotoRequest(pending: staged,
                           jpeg: Data(repeating: 0, count: OutgoingPhoto.maxBytes + 1), threadID: thread)) == nil)

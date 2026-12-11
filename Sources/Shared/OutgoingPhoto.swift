@@ -47,7 +47,9 @@ extension ChatClient {
         request.timeoutInterval = 30
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.httpBody = try JSONEncoder().encode(Payload(
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        request.httpBody = try encoder.encode(Payload(
             model: settings.model, client_msg_id: pending.id.uuidString.lowercased(),
             fishwatch_thread: threadID?.uuidString.lowercased(), caption: caption,
             image: .init(data_base64: jpeg.base64EncodedString())
