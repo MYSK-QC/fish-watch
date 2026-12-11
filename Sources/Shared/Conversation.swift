@@ -34,8 +34,10 @@ struct Conversation: Identifiable, Codable, Equatable {
         messages = messages.enumerated().sorted {
             $0.element.at == $1.element.at ? $0.offset < $1.offset : $0.element.at < $1.element.at
         }.map { $0.element }
-        // 只保留最近 30 条，手表屏幕装不下更多。
+        #if os(watchOS)
+        // 手表只留最近 30 条；手机上保留完整历史。
         if messages.count > 30 { messages = Array(messages.suffix(30)) }
+        #endif
     }
 
     @discardableResult
