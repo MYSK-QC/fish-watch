@@ -146,7 +146,7 @@ struct ConversationListView: View {
 
     private func savedToken(for gateway: PersonalGateway) -> String? {
         PersonalGatewayCredential.read(for: gateway)
-            ?? gateway.previouslyUsedToken(in: conversations, legacy: EndpointSettings.load())
+            ?? gateway.previouslyUsedToken(in: conversations, legacy: EndpointSettings.load(from: .standard))
     }
 
     private func beginAdding() {
