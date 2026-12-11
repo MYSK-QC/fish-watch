@@ -114,7 +114,17 @@ enum ChatFlowSmoke {
         precondition(request.url?.absoluteString == "https://first.invalid/v1/inbox?model=su&after=7")
         precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic")
         precondition(ChatClient(settings: EndpointSettings(baseURL: "http://external.invalid", token: "x", model: "su")).makeInboxRequest(after: 0) == nil)
-        precondition(ChatClient(settings: EndpointSettings(baseURL: "https://first.invalid", token: "x", model: "lead")).makeInboxRequest(after: 0) == nil)
+        let leadClient = ChatClient(settings: EndpointSettings(baseURL: "https://first.invalid", token: "x", model: "lead"))
+        let leadPending = ChatMessage(role: .user, text: "运维回执测试")
+        let leadSend = try leadClient.makeRequest(history: [], pending: leadPending, sync: true, preferAsync: true)
+        precondition(leadSend.value(forHTTPHeaderField: "Prefer") == "respond-async")
+        let leadBody = try JSONSerialization.jsonObject(with: leadSend.httpBody!) as! [String: Any]
+        precondition(leadBody["model"] as? String == "lead" && leadBody["fishwatch_sync"] as? Bool == true)
+        precondition(leadClient.makeHistoryRequest(after: 0, threadID: nil)?.url?.query?.contains("model=lead") == true)
+        let unmappedModel = ChatClient(settings: EndpointSettings(baseURL: "https://first.invalid", token: "x", model: "other"))
+        precondition(unmappedModel.makeHistoryRequest(after: 0, threadID: nil) == nil)
+        let unmappedSend = try unmappedModel.makeRequest(history: [], pending: leadPending, sync: true, preferAsync: true)
+        precondition(unmappedSend.value(forHTTPHeaderField: "Prefer") == nil)
         let incomingID = UUID()
         let event = ProactiveInboxMessage(id: incomingID, cursor: 21, text: "A note she sent first", atMS: 1700000000000)
         let nextPending = su.stage("Reply while syncing")!
