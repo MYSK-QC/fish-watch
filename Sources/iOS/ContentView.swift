@@ -25,7 +25,10 @@ struct ConversationListView: View {
         let active: Bool
         let selections: [WatchSelection]
         let notificationRefresh: UInt
+        let awaitingReply: Bool
     }
+
+    private var awaitingReply: Bool { conversations.contains { $0.isAwaitingReply && isSyncTarget($0) } }
 
     private struct PushRoute: Equatable {
         let id: UUID
@@ -110,13 +113,13 @@ struct ConversationListView: View {
                 openPushedConversation(destination)
             }
             .task(id: SyncTask(active: scenePhase == .active, selections: conversations.map(WatchSelection.init),
-                               notificationRefresh: notificationRefresh)) {
+                               notificationRefresh: notificationRefresh, awaitingReply: awaitingReply)) {
                 guard scenePhase == .active else { return }
                 while !Task.isCancelled {
                     await refreshMessages()
                     let activeRoutes = conversations.filter { $0.sharedThreadID != nil && isSyncTarget($0) }
                     await push.sync(activeRoutes.map { $0.endpoint.requestSettings })
-                    do { try await Task.sleep(for: .seconds(25)) } catch { return }
+                    do { try await Task.sleep(for: .seconds(awaitingReply ? 4 : 25)) } catch { return }
                 }
             }
             .onAppear { PhoneLink.shared.start() }
@@ -143,7 +146,8 @@ struct ConversationListView: View {
             do {
                 for _ in 0..<5 {
                     guard !Task.isCancelled else { return }
-                    let page = try await client.fetchHistory(after: cursor, threadID: targetThread)
+                    let page = try await client.fetchHistory(after: cursor, threadID: targetThread,
+                                                              awaiting: target.awaitingReplyIDs ?? [])
                     let legacy = page == nil && targetThread == nil
                         ? try await client.fetchInbox(after: target.inboxCursor ?? 0) : []
                     guard !Task.isCancelled, let index = conversations.firstIndex(where: {
@@ -203,7 +207,9 @@ struct ChatView: View {
                         ForEach(convo.timeline) { message in
                             bubble(message).id(message.id)
                         }
-                        if busy { Text("她正在打字…").font(.footnote).foregroundStyle(.secondary) }
+                        if busy && convo.pendingMessage != nil {
+                            Text("发送中…").font(.footnote).foregroundStyle(.secondary)
+                        }
                     }
                     .padding()
                 }
@@ -273,7 +279,8 @@ struct ChatView: View {
     }
 
     private func bubble(_ message: ChatMessage) -> some View {
-        HStack {
+        let issue = convo.replyIssue(for: message.id)
+        return HStack {
             if message.role == .user { Spacer(minLength: 40) }
             Group {
                 if let image = message.image, image.valid {
@@ -282,7 +289,10 @@ struct ChatView: View {
                 } else if message.voice?.valid == true {
                     VoiceMessageButton(playback: voicePlayback, message: message, settings: convo.endpoint.requestSettings)
                 } else {
-                    Text(message.text)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(message.text)
+                        if let issue { Text(issue).font(.caption).opacity(0.8) }
+                    }
                 }
             }
                 .padding(10)
@@ -317,12 +327,16 @@ struct ChatView: View {
         sendingIDs.insert(conversationID)
         defer { sendingIDs.remove(conversationID) }
         do {
-            let reply = try await ChatClient(settings: settings).send(history: history, pending: pending,
-                                                                  sync: syncEnabled, threadID: convo.sharedThreadID)
+            let result = try await ChatClient(settings: settings).submit(history: history, pending: pending,
+                                                                      sync: syncEnabled, threadID: convo.sharedThreadID)
             guard convo.id == conversationID, convo.endpoint.requestSettings == settings else { return }
-            convo.complete(pending.id, result: reply)
+            switch result {
+            case .accepted(let receipt): convo.accept(receipt)
+            case .completed(let reply): convo.complete(pending.id, result: reply)
+            }
         } catch {
-            errorText = error.localizedDescription
+            if convo.id == conversationID, convo.endpoint.requestSettings == settings,
+               convo.pendingMessage?.id == pending.id { errorText = error.localizedDescription }
         }
     }
 }

@@ -5,7 +5,58 @@ import FoundationNetworking
 
 @main
 enum ChatFlowSmoke {
+    static func asyncSendReceipt() throws {
+        var chat = Conversation(name: "Async", endpoint: ConvoEndpoint(baseURL: "https://test.invalid", token: "fake", model: "ake"))
+        let out = chat.stage("hello")!
+        let thread = UUID()
+        let client = ChatClient(settings: chat.endpoint.requestSettings)
+        let asyncRequest = try client.makeRequest(history: [], pending: out, sync: true, threadID: thread, preferAsync: true)
+        let legacyRequest = try client.makeRequest(history: [], pending: out, sync: false, preferAsync: true)
+        precondition(asyncRequest.value(forHTTPHeaderField: "Prefer") == "respond-async")
+        precondition(legacyRequest.value(forHTTPHeaderField: "Prefer") == nil)
+
+        let data = try JSONSerialization.data(withJSONObject: ["thread_id": thread.uuidString,
+            "message_id": out.id.uuidString, "at_ms": 1700000000000])
+        let result = try ChatClient.decodeSubmission(data, status: 202, pending: out.id, threadID: thread, preferAsync: true)
+        guard case .accepted(let receipt) = result else { fatalError("Expected receipt") }
+        precondition((try? ChatClient.decodeSubmission(data, status: 202, pending: UUID(),
+                                                       threadID: thread, preferAsync: true)) == nil)
+        precondition((try? ChatClient.decodeSubmission(data, status: 202, pending: out.id,
+                                                       threadID: UUID(), preferAsync: true)) == nil)
+        precondition(chat.accept(receipt))
+        precondition(!chat.accept(receipt))
+        precondition(chat.pendingMessage == nil && chat.timeline.map(\.id) == [out.id] && chat.isAwaitingReply)
+        var reopened = try JSONDecoder().decode(Conversation.self, from: JSONEncoder().encode(chat))
+        precondition(reopened.isAwaitingReply && reopened.pendingMessage == nil)
+        precondition(reopened.stage("follow-up") != nil)
+        let sent = HistoryMessage(id: out.id, cursor: 1, role: .user, text: "hello", atMS: 1700000000000,
+                                  proactive: false, asyncSend: true)
+        let reply = HistoryMessage(id: UUID(), cursor: 2, role: .assistant, text: "later",
+                                   atMS: 1700000120000, proactive: false, replyTo: out.id)
+        reopened.mergeHistory(HistoryPage(threadID: thread, messages: [sent, reply], hasMore: false))
+        precondition(reopened.messages.map(\.id) == [out.id, reply.id] && !reopened.isAwaitingReply)
+        precondition(reopened.pendingMessage?.text == "follow-up")
+
+        var lostAck = Conversation(name: "Lost ACK", endpoint: chat.endpoint)
+        let awaiting = lostAck.stage("hello")!
+        let row = HistoryMessage(id: awaiting.id, cursor: 1, role: .user, text: "hello", atMS: 1700000000000,
+                                 proactive: false, asyncSend: true)
+        lostAck.mergeHistory(HistoryPage(threadID: thread, messages: [row], hasMore: false))
+        precondition(lostAck.pendingMessage == nil && lostAck.isAwaitingReply)
+        let fetch = client.makeHistoryRequest(after: 1, threadID: thread, awaiting: [awaiting.id])!
+        precondition(fetch.url?.query?.contains("awaiting=" + awaiting.id.uuidString.lowercased()) == true)
+        lostAck.mergeHistory(HistoryPage(threadID: thread, messages: [], hasMore: false,
+            replyStatuses: [ReplyStatus(id: awaiting.id, state: "unconfirmed")]))
+        precondition(!lostAck.isAwaitingReply && lostAck.replyIssue(for: awaiting.id) != nil)
+        precondition(lostAck.messages.count == 1 && lostAck.pendingMessage == nil)
+
+        let old = Data(#"{"choices":[{"message":{"content":"legacy reply"}}]}"#.utf8)
+        let legacy = try ChatClient.decodeSubmission(old, status: 200, pending: out.id, threadID: nil, preferAsync: true)
+        guard case .completed(let answer) = legacy, answer.text == "legacy reply" else { fatalError("Legacy reply lost") }
+    }
+
     static func main() throws {
+        try asyncSendReceipt()
         let suite = "fishwatch-smoke-" + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }

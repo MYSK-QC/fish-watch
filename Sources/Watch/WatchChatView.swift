@@ -23,6 +23,11 @@ private struct WatchConversationList: View {
         let active: Bool
         let routes: [WatchSelection]
         let notificationRefresh: UInt
+        let awaitingReply: Bool
+    }
+
+    private var awaitingReply: Bool {
+        link.conversations.contains { chats.threads[$0.id]?.isAwaitingReply == true && isSyncTarget($0) }
     }
 
     private struct PushRouteTask: Equatable {
@@ -98,7 +103,7 @@ private struct WatchConversationList: View {
         }
         .task(id: InboxRefresh(active: scenePhase == .active, routes: link.conversations.map {
             WatchSelection(conversationID: $0.id, name: $0.name, endpoint: $0.endpoint.requestSettings)
-        }, notificationRefresh: notificationRefresh)) {
+        }, notificationRefresh: notificationRefresh, awaitingReply: awaitingReply)) {
             guard scenePhase == .active else { return }
             guard link.conversations.contains(where: {
                 ChatClient(settings: $0.endpoint.requestSettings).inboxRouteKey != nil
@@ -111,7 +116,7 @@ private struct WatchConversationList: View {
                     chats.threads[$0.id]?.sharedThreadID != nil && isSyncTarget($0)
                 }
                 await push.sync(targets.map { $0.endpoint.requestSettings })
-                do { try await Task.sleep(for: .seconds(25)) } catch { return }
+                do { try await Task.sleep(for: .seconds(awaitingReply ? 4 : 25)) } catch { return }
             }
         }
         .onChange(of: link.conversations, initial: true) { _, conversations in
@@ -224,6 +229,7 @@ private struct WatchChatView: View {
 
     private func bubble(_ message: ChatMessage) -> some View {
         let own = message.role == .user
+        let issue = thread?.replyIssue(for: message.id)
         return HStack(spacing: 0) {
             if own { Spacer(minLength: 20) }
             Group {
@@ -238,7 +244,10 @@ private struct WatchChatView: View {
                 } else if message.voice?.valid == true {
                     VoiceMessageButton(playback: voicePlayback, message: message, settings: conversation.endpoint.requestSettings)
                 } else {
-                    Text(message.text)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(message.text)
+                        if let issue { Text(issue).font(.caption2).opacity(0.8) }
+                    }
                 }
             }
                 .font(.system(size: 13))
@@ -254,7 +263,7 @@ private struct WatchChatView: View {
 
     private var composer: some View {
         VStack(spacing: 4) {
-            if busy {
+            if busy && thread?.pendingMessage != nil {
                 Text("正在发送…").font(.caption2).foregroundStyle(.secondary)
             } else if !ready {
                 Text("请在 iPhone 上配置接口").font(.caption2).foregroundStyle(.secondary)

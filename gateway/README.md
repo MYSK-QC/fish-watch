@@ -1,6 +1,6 @@
 # FishWatch 网关
 
-需要 Node.js 20 或更高版本，无第三方依赖。进入 `gateway/` 后复制 `config.example.json` 为 `config.json`。为每台设备生成独立令牌。
+建议使用 Node.js 22 或 26。图片功能使用 `sharp`；部署前在 `gateway/` 运行 `npm install`。进入 `gateway/` 后复制 `config.example.json` 为 `config.json`。为每台设备生成独立令牌。
 
 ```sh
 node --input-type=module -e "import {randomBytes,createHash} from 'node:crypto'; const token=randomBytes(32).toString('base64url'); console.log(JSON.stringify({token,tokenHash:createHash('sha256').update(token).digest('hex')},null,2));"
@@ -29,13 +29,23 @@ node index.mjs
 | GET `/messages?since=<msg_id>&model=<id>` | 补拉游标之后最多 200 条消息。下一页用本页最后一条的 `msg_id` |
 | POST `/devices` | 保存 `device_id`、`apns_token` 和 `platform`。省略 `device_id` 时使用令牌配置中的 `id` |
 
+已配置共享历史的鱼信客户端，可在上述 POST 带 `Prefer: respond-async`。
+网关先存用户消息，回 `202` 和会话、消息编号，再排队请求机器人；完成后另存回复，并经已有的 APNs 设置通知双端。
+旧客户端不发送此头，仍走原来的同步接口；新客户端也能读取旧网关的 `200` 同步回复。
+回执丢失时可用同一个消息编号重试；网关重启后无法确认的请求不会自动重发，历史同步可显示其状态。
+诊断日志只记请求编号、阶段、上游状态码及耗时，不记聊天正文或凭据。
+
 聊天、补拉和设备登记使用 `Authorization: Bearer <token>`，合计每令牌每滚动分钟 20 次、每滚动 24 小时 500 次。启用 `stream: true` 时，完整回复作为一个 SSE chunk 发送，随后发送 `[DONE]`。
 
 ```sh
-node --test
+npm install
 npm test
 ```
+
+CI 设置 `FISHWATCH_TEST_NATIVE_IMAGES=1`，同时验证真实图片解码。
 
 测试只使用回环 HTTP 和模拟上游。
 
 可选的 Aurabot 主动文字收件功能见 [接线和隔离测试](../docs/proactive-inbox.md)。未配置时不启动写入口。
+
+阿壳发图与权限配置见[鱼信收图](../docs/image-receive.md)。更新生产网关时，不替换 `config.json`、历史数据或密钥。重启后在本机检查 `/health` 返回 200；对 `/v1/image` 发一个不带凭据的 GET 应返回 401，而不是 404。后者通常表示实际运行的还是不支持图片的旧版网关。图片写入口仍只监听回环地址。

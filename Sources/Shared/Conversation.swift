@@ -17,6 +17,38 @@ struct Conversation: Identifiable, Codable, Equatable {
     var sharedThreadID: UUID?
     var historyCursor: Int?
     var localCredentialTag: String?
+    var awaitingReplyIDs: [UUID]?
+    var replyIssues: [UUID: String]?
+
+    var isAwaitingReply: Bool { !(awaitingReplyIDs ?? []).isEmpty }
+
+    func replyIssue(for id: UUID) -> String? {
+        switch replyIssues?[id] {
+        case "failed": return "回复失败，消息已发出"
+        case "unconfirmed": return "回复未确认，消息已发出"
+        default: return nil
+        }
+    }
+
+    private mutating func expectReply(_ id: UUID) {
+        if awaitingReplyIDs == nil { awaitingReplyIDs = [] }
+        if awaitingReplyIDs?.contains(id) == false { awaitingReplyIDs?.append(id) }
+    }
+
+    @discardableResult
+    mutating func accept(_ receipt: MessageReceipt) -> Bool {
+        guard let pendingMessage, pendingMessage.id == receipt.messageID,
+              sharedThreadID == nil || sharedThreadID == receipt.threadID else { return false }
+        sharedThreadID = receipt.threadID
+        if !messages.contains(where: { $0.id == receipt.messageID }) {
+            messages.append(ChatMessage(role: .user, text: pendingMessage.text,
+                                        at: Date(timeIntervalSince1970: receipt.atMS / 1000), id: receipt.messageID))
+        }
+        self.pendingMessage = nil
+        expectReply(receipt.messageID)
+        orderMessages()
+        return true
+    }
 
     mutating func mergeHistory(_ page: HistoryPage) {
         guard sharedThreadID == nil || sharedThreadID == page.threadID else { return }
@@ -31,8 +63,26 @@ struct Conversation: Identifiable, Codable, Equatable {
             } else {
                 messages.append(incoming)
             }
-            if pendingMessage?.id == row.id { pendingMessage = nil }
+            if pendingMessage?.id == row.id {
+                if row.asyncSend == true { expectReply(row.id) }
+                pendingMessage = nil
+            }
+            if let replyTo = row.replyTo {
+                awaitingReplyIDs?.removeAll { $0 == replyTo }
+                replyIssues?[replyTo] = nil
+            }
             historyCursor = row.cursor
+        }
+        for status in page.replyStatuses ?? [] where awaitingReplyIDs?.contains(status.id) == true {
+            switch status.state {
+            case "replied":
+                awaitingReplyIDs?.removeAll { $0 == status.id }
+            case "failed", "unconfirmed":
+                awaitingReplyIDs?.removeAll { $0 == status.id }
+                if replyIssues == nil { replyIssues = [:] }
+                replyIssues?[status.id] = status.state
+            default: break
+            }
         }
         orderMessages()
     }

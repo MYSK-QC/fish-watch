@@ -28,8 +28,12 @@ struct HistoryMessage: Decodable {
     let proactive: Bool
     var voice: VoiceAttachment? = nil
     var image: ImageAttachment? = nil
+    var asyncSend: Bool? = nil
+    var replyTo: UUID? = nil
 
-    enum CodingKeys: String, CodingKey { case id, cursor, role, text, proactive, voice, image, atMS = "at_ms" }
+    enum CodingKeys: String, CodingKey {
+        case id, cursor, role, text, proactive, voice, image, atMS = "at_ms", asyncSend = "async_send", replyTo = "reply_to"
+    }
 
     var local: ChatMessage {
         ChatMessage(role: role, text: text, at: Date(timeIntervalSince1970: atMS / 1000), id: id, voice: voice, image: proactive ? image : nil)
@@ -40,7 +44,27 @@ struct HistoryPage: Decodable {
     let threadID: UUID
     let messages: [HistoryMessage]
     let hasMore: Bool
-    enum CodingKeys: String, CodingKey { case threadID = "thread_id", messages, hasMore = "has_more" }
+    var replyStatuses: [ReplyStatus]? = nil
+    enum CodingKeys: String, CodingKey {
+        case threadID = "thread_id", messages, hasMore = "has_more", replyStatuses = "reply_statuses"
+    }
+}
+
+struct ReplyStatus: Decodable {
+    let id: UUID
+    let state: String
+}
+
+struct MessageReceipt: Decodable {
+    let threadID: UUID
+    let messageID: UUID
+    let atMS: Double
+    enum CodingKeys: String, CodingKey { case threadID = "thread_id", messageID = "message_id", atMS = "at_ms" }
+}
+
+enum ChatSubmission {
+    case accepted(MessageReceipt)
+    case completed(ChatReply)
 }
 
 struct SharedReply: Decodable {
@@ -57,7 +81,8 @@ struct ChatReply {
 struct ChatClient {
     var settings: EndpointSettings
 
-    func makeRequest(history: [ChatMessage], pending: ChatMessage, sync: Bool = false, threadID: UUID? = nil) throws -> URLRequest {
+    func makeRequest(history: [ChatMessage], pending: ChatMessage, sync: Bool = false, threadID: UUID? = nil,
+                     preferAsync: Bool = false) throws -> URLRequest {
         guard var base = URLComponents(string: settings.baseURL),
               let scheme = base.scheme?.lowercased(), ["https", "http"].contains(scheme),
               let host = base.host, !host.isEmpty, base.user == nil, base.password == nil else {
@@ -85,6 +110,7 @@ struct ChatClient {
         if sync && inboxRouteKey != nil {
             payload["fishwatch_sync"] = true
             if let threadID { payload["fishwatch_thread"] = threadID.uuidString }
+            if preferAsync { request.setValue("respond-async", forHTTPHeaderField: "Prefer") }
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         return request
@@ -158,15 +184,16 @@ struct ChatClient {
         ])
     }
 
-    func makeHistoryRequest(after: Int, threadID: UUID?) -> URLRequest? {
+    func makeHistoryRequest(after: Int, threadID: UUID?, awaiting: [UUID] = []) -> URLRequest? {
         var query = [URLQueryItem(name: "model", value: settings.model),
                      URLQueryItem(name: "after", value: String(max(0, after)))]
         if let threadID { query.append(URLQueryItem(name: "thread", value: threadID.uuidString)) }
+        query += awaiting.prefix(24).map { URLQueryItem(name: "awaiting", value: $0.uuidString.lowercased()) }
         return serviceRequest("history", query: query)
     }
 
-    func fetchHistory(after: Int, threadID: UUID?) async throws -> HistoryPage? {
-        guard let request = makeHistoryRequest(after: after, threadID: threadID) else { return nil }
+    func fetchHistory(after: Int, threadID: UUID?, awaiting: [UUID] = []) async throws -> HistoryPage? {
+        guard let request = makeHistoryRequest(after: after, threadID: threadID, awaiting: awaiting) else { return nil }
         let (data, response) = try await URLSession.shared.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode
         if status == 404 || status == 405 { return nil }
@@ -188,13 +215,24 @@ struct ChatClient {
         }
     }
 
-    func send(history: [ChatMessage], pending: ChatMessage, sync: Bool = false, threadID: UUID? = nil) async throws -> ChatReply {
-        let request = try makeRequest(history: history, pending: pending, sync: sync, threadID: threadID)
+    func submit(history: [ChatMessage], pending: ChatMessage, sync: Bool = false, threadID: UUID? = nil) async throws -> ChatSubmission {
+        let request = try makeRequest(history: history, pending: pending, sync: sync, threadID: threadID, preferAsync: true)
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw ChatError(message: "没有响应") }
-        guard http.statusCode == 200 else {
-            let text = String(data: data, encoding: .utf8) ?? ""
-            throw ChatError(message: "接口返回 \(http.statusCode)：\(text.prefix(80))")
+        return try Self.decodeSubmission(data, status: http.statusCode, pending: pending.id, threadID: threadID,
+                                         preferAsync: request.value(forHTTPHeaderField: "Prefer") != nil)
+    }
+
+    static func decodeSubmission(_ data: Data, status: Int, pending: UUID, threadID: UUID?,
+                                 preferAsync: Bool) throws -> ChatSubmission {
+        if status == 202 && preferAsync {
+            let receipt = try JSONDecoder().decode(MessageReceipt.self, from: data)
+            guard receipt.messageID == pending, receipt.atMS.isFinite,
+                  threadID == nil || threadID == receipt.threadID else { throw ChatError(message: "网关回执不匹配") }
+            return .accepted(receipt)
+        }
+        guard status == 200 else {
+            throw ChatError(message: "网关返回 \(status)，请先查看聊天是否已同步")
         }
 
         struct Reply: Decodable {
@@ -209,6 +247,6 @@ struct ChatClient {
         guard let text = reply.choices.first?.message.content, !text.isEmpty else {
             throw ChatError(message: "她没说话")
         }
-        return ChatReply(text: text, shared: reply.fishwatch_history)
+        return .completed(ChatReply(text: text, shared: reply.fishwatch_history))
     }
 }

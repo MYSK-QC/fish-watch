@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main, review/fishwatch-chat-reliability, review/fishwatch-proactive-inbox, review/fishwatch-shared-history, review/fishwatch-voice-playback, review/fishwatch-images]
+    branches: [main, review/fishwatch-chat-reliability, review/fishwatch-proactive-inbox, review/fishwatch-shared-history, review/fishwatch-voice-playback, review/fishwatch-images, review/fishwatch-async-replies]
   workflow_dispatch:
 
 jobs:
