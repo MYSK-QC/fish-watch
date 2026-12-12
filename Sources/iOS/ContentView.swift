@@ -203,7 +203,19 @@ struct ChatView: View {
     private var busy: Bool { sendingIDs.contains(convo.id) }
     @State private var errorText: String?
     @State private var showSettings = false
+    @State private var expandedTimes: Set<UUID> = []
     @FocusState private var inputFocused: Bool
+
+    private static let shortTimeFormatter = makeTimeFormatter("HH:mm")
+    private static let fullTimeFormatter = makeTimeFormatter("yyyy-MM-dd HH:mm")
+
+    private static func makeTimeFormatter(_ format: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = format
+        return formatter
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -283,19 +295,37 @@ struct ChatView: View {
     }
 
     private func bubble(_ message: ChatMessage) -> some View {
+        let expanded = expandedTimes.contains(message.id)
+        let formatter = expanded ? Self.fullTimeFormatter : Self.shortTimeFormatter
         HStack {
             if message.role == .user { Spacer(minLength: 40) }
-            Group {
-                if message.voice?.valid == true {
-                    VoiceMessageButton(playback: voicePlayback, message: message, settings: convo.endpoint.requestSettings)
-                } else {
-                    Text(message.text)
+            VStack(alignment: message.role == .user ? .trailing : .leading, spacing: 2) {
+                Group {
+                    if message.voice?.valid == true {
+                        VoiceMessageButton(playback: voicePlayback, message: message, settings: convo.endpoint.requestSettings)
+                    } else {
+                        Text(message.text)
+                    }
                 }
-            }
                 .padding(10)
                 .background(message.role == .user ? Color.accentColor.opacity(0.85) : Color(.secondarySystemBackground))
                 .foregroundStyle(message.role == .user ? .white : .primary)
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                Button {
+                    inputFocused = false
+                    if expanded {
+                        expandedTimes.remove(message.id)
+                    } else {
+                        expandedTimes.insert(message.id)
+                    }
+                } label: {
+                    Text(formatter.string(from: message.at))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
             if message.role == .assistant { Spacer(minLength: 40) }
         }
     }
