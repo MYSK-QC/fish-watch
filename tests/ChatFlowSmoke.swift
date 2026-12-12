@@ -55,8 +55,51 @@ enum ChatFlowSmoke {
         guard case .completed(let answer) = legacy, answer.text == "legacy reply" else { fatalError("Legacy reply lost") }
     }
 
+    static func rebuildHistoryFromHead() {
+        let thread = UUID()
+        let old = ChatMessage(role: .assistant, text: "removed at the server")
+        let live = UUID()
+        var chat = Conversation(name: "History reset", messages: [old])
+        chat.sharedThreadID = thread
+        chat.historyCursor = 55
+        chat.awaitingReplyIDs = [live]
+        let pending = chat.stage("still on this device")!
+
+        let head = HistoryMessage(id: UUID(), cursor: 3, role: .assistant, text: "new head",
+                                  atMS: 1700000000000, proactive: false)
+        let wrong = HistoryPage(threadID: UUID(), messages: [head], hasMore: true)
+        let reset = HistoryPage(threadID: thread, messages: [head, head], hasMore: true)
+        let saved = chat
+        precondition(!chat.needsHistoryRebuild(wrong, requestedAfter: 55))
+        chat.mergeHistory(wrong, requestedAfter: 55)
+        chat.mergeHistory(reset, requestedAfter: 54)
+        precondition(chat == saved)
+        chat.mergeHistory(HistoryPage(threadID: thread, messages: [], hasMore: false), requestedAfter: 55)
+        precondition(chat == saved)
+        precondition(chat.needsHistoryRebuild(reset, requestedAfter: 55))
+        chat.mergeHistory(reset, requestedAfter: 55)
+        precondition(chat.messages.map(\.id) == [head.id] && chat.historyCursor == 3)
+        precondition(chat.pendingMessage?.id == pending.id && chat.awaitingReplyIDs == [live])
+
+        let sent = HistoryMessage(id: pending.id, cursor: 4, role: .user, text: pending.text,
+                                  atMS: 1700000001000, proactive: false, asyncSend: true)
+        let reply = HistoryMessage(id: UUID(), cursor: 5, role: .assistant, text: "later",
+                                   atMS: 1700000002000, proactive: false, replyTo: pending.id)
+        let next = HistoryPage(threadID: thread, messages: [sent, reply], hasMore: false,
+                               replyStatuses: [ReplyStatus(id: live, state: "failed")])
+        chat.mergeHistory(next, requestedAfter: 3)
+        precondition(chat.messages.map(\.id) == [head.id, pending.id, reply.id])
+        precondition(chat.historyCursor == 5 && chat.pendingMessage == nil && !chat.isAwaitingReply)
+        precondition(chat.replyIssue(for: live) != nil)
+        let rebuilt = chat
+        chat.mergeHistory(reset, requestedAfter: 55)
+        precondition(chat == rebuilt)
+        print("History rebuild, pagination, stale response, and send states passed")
+    }
+
     static func main() throws {
         try asyncSendReceipt()
+        rebuildHistoryFromHead()
         let suite = "fishwatch-smoke-" + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }

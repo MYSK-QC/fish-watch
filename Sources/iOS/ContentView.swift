@@ -144,7 +144,10 @@ struct ConversationListView: View {
             var targetThread = target.sharedThreadID
             var cursor = target.historyCursor ?? 0
             do {
-                for _ in 0..<5 {
+                var pageCount = 0
+                var pageLimit = 5
+                while pageCount < pageLimit {
+                    pageCount += 1
                     guard !Task.isCancelled else { return }
                     let page = try await client.fetchHistory(after: cursor, threadID: targetThread,
                                                               awaiting: target.awaitingReplyIDs ?? [])
@@ -155,10 +158,20 @@ struct ConversationListView: View {
                     }) else { break }
                     let previous = conversations[index]
                     var next = previous
-                    if let page { next.mergeHistory(page) } else if legacy.count > 0 { next.mergeInbox(legacy) }
+                    var rebuilt = false
+                    if let page {
+                        guard cursor == (previous.historyCursor ?? 0),
+                              targetThread == previous.sharedThreadID else { break }
+                        rebuilt = previous.needsHistoryRebuild(page, requestedAfter: cursor)
+                        next.mergeHistory(page, requestedAfter: cursor)
+                        if rebuilt { pageLimit = 20 }
+                    } else if !legacy.isEmpty {
+                        next.mergeInbox(legacy)
+                    }
                     if next != previous { conversations[index] = next; save() }
                     syncErrors[target.id] = nil
-                    guard page?.hasMore == true, let nextCursor = next.historyCursor, nextCursor > cursor else { break }
+                    guard page?.hasMore == true, let nextCursor = next.historyCursor,
+                          nextCursor > (rebuilt ? 0 : cursor) else { break }
                     cursor = nextCursor
                     targetThread = next.sharedThreadID
                 }
@@ -197,7 +210,19 @@ struct ChatView: View {
     private var busy: Bool { sendingIDs.contains(convo.id) }
     @State private var errorText: String?
     @State private var showSettings = false
+    @State private var expandedTimes: Set<UUID> = []
     @FocusState private var inputFocused: Bool
+
+    private static let shortTimeFormatter = makeTimeFormatter("HH:mm")
+    private static let fullTimeFormatter = makeTimeFormatter("yyyy-MM-dd HH:mm")
+
+    private static func makeTimeFormatter(_ format: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = format
+        return formatter
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -280,25 +305,44 @@ struct ChatView: View {
 
     private func bubble(_ message: ChatMessage) -> some View {
         let issue = convo.replyIssue(for: message.id)
+        let expanded = expandedTimes.contains(message.id)
+        let formatter = expanded ? Self.fullTimeFormatter : Self.shortTimeFormatter
         return HStack {
             if message.role == .user { Spacer(minLength: 40) }
-            Group {
-                if let image = message.image, image.valid {
-                    FishImageBubble(message: message, image: image, settings: convo.endpoint.requestSettings)
-                        .id(convo.endpoint.requestSettings)
-                } else if message.voice?.valid == true {
-                    VoiceMessageButton(playback: voicePlayback, message: message, settings: convo.endpoint.requestSettings)
-                } else {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(message.text)
-                        if let issue { Text(issue).font(.caption).opacity(0.8) }
+            VStack(alignment: message.role == .user ? .trailing : .leading, spacing: 2) {
+                Group {
+                    if let image = message.image, image.valid {
+                        FishImageBubble(message: message, image: image, settings: convo.endpoint.requestSettings)
+                            .id(convo.endpoint.requestSettings)
+                    } else if message.voice?.valid == true {
+                        VoiceMessageButton(playback: voicePlayback, message: message, settings: convo.endpoint.requestSettings)
+                    } else {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(message.text)
+                            if let issue { Text(issue).font(.caption).opacity(0.8) }
+                        }
                     }
                 }
+                    .padding(10)
+                    .background(message.role == .user ? Color.accentColor.opacity(0.85) : Color(.secondarySystemBackground))
+                    .foregroundStyle(message.role == .user ? .white : .primary)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                Button {
+                    inputFocused = false
+                    if expanded {
+                        expandedTimes.remove(message.id)
+                    } else {
+                        expandedTimes.insert(message.id)
+                    }
+                } label: {
+                    Text(formatter.string(from: message.at))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint(expanded ? "收起日期" : "查看完整日期")
             }
-                .padding(10)
-                .background(message.role == .user ? Color.accentColor.opacity(0.85) : Color(.secondarySystemBackground))
-                .foregroundStyle(message.role == .user ? .white : .primary)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             if message.role == .assistant { Spacer(minLength: 40) }
         }
     }

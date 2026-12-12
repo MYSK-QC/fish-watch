@@ -50,8 +50,21 @@ struct Conversation: Identifiable, Codable, Equatable {
         return true
     }
 
-    mutating func mergeHistory(_ page: HistoryPage) {
+    /// A server restarting pagination can return rows at or before the requested cursor.
+    /// A concurrent, already superseded request must not reset newer local state.
+    func needsHistoryRebuild(_ page: HistoryPage, requestedAfter: Int) -> Bool {
+        guard requestedAfter > 0, requestedAfter == historyCursor,
+              sharedThreadID == nil || sharedThreadID == page.threadID else { return false }
+        return page.messages.contains { $0.cursor <= requestedAfter }
+    }
+
+    mutating func mergeHistory(_ page: HistoryPage, requestedAfter: Int? = nil) {
         guard sharedThreadID == nil || sharedThreadID == page.threadID else { return }
+        if let requestedAfter, requestedAfter != (historyCursor ?? 0) { return }
+        if let requestedAfter, needsHistoryRebuild(page, requestedAfter: requestedAfter) {
+            messages.removeAll()
+            historyCursor = nil
+        }
         sharedThreadID = page.threadID
         for row in page.messages where row.cursor > (historyCursor ?? 0) {
             let incoming = row.local

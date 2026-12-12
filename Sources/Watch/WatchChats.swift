@@ -59,10 +59,19 @@ final class WatchChats: ObservableObject {
                     guard !Task.isCancelled, stillCurrent(conversation),
                           var current = threads[conversation.id], current.endpoint == before.endpoint,
                           current.localCredentialTag == before.localCredentialTag else { break }
-                    if let page { current.mergeHistory(page) } else if legacy.count > 0 { current.mergeInbox(legacy) }
+                    var rebuilt = false
+                    if let page {
+                        guard cursor == (current.historyCursor ?? 0),
+                              threadID == current.sharedThreadID else { break }
+                        rebuilt = current.needsHistoryRebuild(page, requestedAfter: cursor)
+                        current.mergeHistory(page, requestedAfter: cursor)
+                    } else if !legacy.isEmpty {
+                        current.mergeInbox(legacy)
+                    }
                     if current != threads[conversation.id] { save(current) }
                     syncErrors[conversation.id] = nil
-                    guard page?.hasMore == true, let next = current.historyCursor, next > cursor else { break }
+                    guard page?.hasMore == true, let next = current.historyCursor,
+                          next > (rebuilt ? 0 : cursor) else { break }
                     cursor = next
                     threadID = current.sharedThreadID
                 }
