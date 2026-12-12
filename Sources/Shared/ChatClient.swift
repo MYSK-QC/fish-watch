@@ -74,7 +74,7 @@ struct ChatClient {
         if !settings.token.isEmpty {
             request.setValue("Bearer \(settings.token)", forHTTPHeaderField: "Authorization")
         }
-        request.timeoutInterval = 90
+        request.timeoutInterval = 300
 
         var payload: [String: Any] = [
             "model": settings.model,
