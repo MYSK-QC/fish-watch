@@ -140,7 +140,10 @@ struct ConversationListView: View {
             var targetThread = target.sharedThreadID
             var cursor = target.historyCursor ?? 0
             do {
-                for _ in 0..<5 {
+                var pageCount = 0
+                var pageLimit = 5
+                while pageCount < pageLimit {
+                    pageCount += 1
                     guard !Task.isCancelled else { return }
                     let page = try await client.fetchHistory(after: cursor, threadID: targetThread)
                     let legacy = page == nil && targetThread == nil
@@ -150,7 +153,15 @@ struct ConversationListView: View {
                     }) else { break }
                     let previous = conversations[index]
                     var next = previous
-                    if let page { next.mergeHistory(page) } else if legacy.count > 0 { next.mergeInbox(legacy) }
+                    if let page {
+                        next.mergeHistory(page)
+                        if next.sharedThreadID == page.threadID && previous.needsHistoryRebuild(page) {
+                            pageLimit = 20
+                            cursor = 0
+                        }
+                    } else if legacy.count > 0 {
+                        next.mergeInbox(legacy)
+                    }
                     if next != previous { conversations[index] = next; save() }
                     syncErrors[target.id] = nil
                     guard page?.hasMore == true, let nextCursor = next.historyCursor, nextCursor > cursor else { break }

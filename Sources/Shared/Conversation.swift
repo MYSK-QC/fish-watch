@@ -18,9 +18,23 @@ struct Conversation: Identifiable, Codable, Equatable {
     var historyCursor: Int?
     var localCredentialTag: String?
 
+    func needsHistoryRebuild(_ page: HistoryPage) -> Bool {
+        guard let historyCursor else { return false }
+        return page.messages.contains { $0.cursor <= historyCursor }
+    }
+
     mutating func mergeHistory(_ page: HistoryPage) {
         guard sharedThreadID == nil || sharedThreadID == page.threadID else { return }
         sharedThreadID = page.threadID
+        // 游标回退说明服务器从头返回历史；重建本地列表，移除已清理的消息。
+        if needsHistoryRebuild(page) {
+            var seen = Set<UUID>()
+            messages = page.messages.filter { seen.insert($0.id).inserted }.map { $0.local }
+            if let pendingMessage, seen.contains(pendingMessage.id) { self.pendingMessage = nil }
+            historyCursor = page.messages.map { $0.cursor }.max()
+            orderMessages()
+            return
+        }
         for row in page.messages where row.cursor > (historyCursor ?? 0) {
             if !messages.contains(where: { $0.id == row.id }) { messages.append(row.local) }
             if pendingMessage?.id == row.id { pendingMessage = nil }
