@@ -1,6 +1,7 @@
-import SwiftUI
 import PhotosUI
+import SwiftUI
 import ImageIO
+import UIKit
 
 @main
 struct FishWatchApp: App {
@@ -27,7 +28,10 @@ struct ConversationListView: View {
         let active: Bool
         let selections: [WatchSelection]
         let notificationRefresh: UInt
+        let awaitingReply: Bool
     }
+
+    private var awaitingReply: Bool { conversations.contains { $0.isAwaitingReply && isSyncTarget($0) } }
 
     private struct PushRoute: Equatable {
         let id: UUID
@@ -114,18 +118,26 @@ struct ConversationListView: View {
                 openPushedConversation(destination)
             }
             .task(id: SyncTask(active: scenePhase == .active, selections: conversations.map(WatchSelection.init),
-                               notificationRefresh: notificationRefresh)) {
+                               notificationRefresh: notificationRefresh, awaitingReply: awaitingReply)) {
                 guard scenePhase == .active else { return }
                 while !Task.isCancelled {
                     await refreshMessages()
                     let activeRoutes = conversations.filter { $0.sharedThreadID != nil && isSyncTarget($0) }
                     await push.sync(activeRoutes.map { $0.endpoint.requestSettings })
-                    do { try await Task.sleep(for: .seconds(25)) } catch { return }
+                    do { try await Task.sleep(for: .seconds(awaitingReply ? 4 : 25)) } catch { return }
                 }
             }
-            .onAppear { PhoneLink.shared.start() }
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active { PhoneLink.shared.flushConversations(); push.start() }
+            .onAppear {
+                PhoneLink.shared.start()
+                let pendingPhotoIDs = Set(conversations.compactMap { conversation -> UUID? in
+                    guard let pending = conversation.pendingMessage, pending.outgoingPhotoCaption != nil else { return nil }
+                    return pending.id
+                })
+                PhotoOutbox.local.prune(keeping: pendingPhotoIDs)
+            }
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                push.setSceneActive(phase == .active)
+                if phase == .active { PhoneLink.shared.flushConversations() }
             }
         }
     }
@@ -149,7 +161,8 @@ struct ConversationListView: View {
                 while pageCount < pageLimit {
                     pageCount += 1
                     guard !Task.isCancelled else { return }
-                    let page = try await client.fetchHistory(after: cursor, threadID: targetThread)
+                    let page = try await client.fetchHistory(after: cursor, threadID: targetThread,
+                                                              awaiting: target.awaitingReplyIDs ?? [])
                     let legacy = page == nil && targetThread == nil
                         ? try await client.fetchInbox(after: target.inboxCursor ?? 0) : []
                     guard !Task.isCancelled, let index = conversations.firstIndex(where: {
@@ -201,11 +214,14 @@ struct ChatView: View {
     @Environment(\.scenePhase) private var audioPhase
     @Binding var convo: Conversation
     @State private var draft = ""
+    @State private var photoDraft: PhotoPickerPayload?
+    @State private var photoEnabledFor: EndpointSettings?
+    @State private var loadingPhoto = false
     @Binding var sendingIDs: Set<UUID>
     let syncEnabled: Bool
     let refreshHistory: () -> Void
     @State private var photo: PhotosPickerItem?
-    @State private var sendingImage = false
+    private var sendingImage: Bool { busy && convo.pendingMessage?.outgoingPhotoCaption != nil }
     @State private var confirmDiscard = false
     private var busy: Bool { sendingIDs.contains(convo.id) }
     @State private var errorText: String?
@@ -225,6 +241,15 @@ struct ChatView: View {
         return formatter
     }
 
+    private var photoTarget: EndpointSettings? {
+        syncEnabled ? convo.endpoint.requestSettings : nil
+    }
+
+    private var canChoosePhoto: Bool {
+        guard let target = photoTarget else { return false }
+        return photoEnabledFor == target
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
@@ -233,7 +258,11 @@ struct ChatView: View {
                         ForEach(convo.timeline) { message in
                             bubble(message).id(message.id)
                         }
-                        if busy { Text(sendingImage ? "发图中…" : "她正在打字…").font(.footnote).foregroundStyle(.secondary) }
+                        if sendingImage {
+                            Text("发图中…").font(.footnote).foregroundStyle(.secondary)
+                        } else if busy && convo.pendingMessage != nil {
+                            Text("发送中…").font(.footnote).foregroundStyle(.secondary)
+                        }
                     }
                     .padding()
                 }
@@ -256,29 +285,14 @@ struct ChatView: View {
                 }
                 .padding(.horizontal)
             }
-            HStack(spacing: 8) {
-                PhotosPicker(selection: $photo, matching: .images) {
-                    Image(systemName: "photo")
-                }
-                .accessibilityLabel("发送图片")
-                .disabled(busy || convo.pendingMessage != nil || !syncEnabled)
-                .onChange(of: photo) { _, item in
-                    if let item { Task { await sendImage(item) } }
-                }
-                TextField("说点什么…", text: $draft, axis: .vertical)
-                    .textFieldStyle(.roundedBorder)
-                    .lineLimit(1...4)
-                    .focused($inputFocused)
-                Button {
-                    inputFocused = false
-                    Task { await send() }
-                } label: {
-                    Image(systemName: "paperplane.fill")
-                }
-                .disabled(busy || convo.pendingMessage != nil || !convo.endpoint.requestSettings.isReady
-                          || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            .padding()
+            composer
+        }
+        .task(id: photoTarget) { await checkPhotoCapability() }
+        .onChange(of: photo) { _, item in
+            if let item { Task { await sendImage(item) } }
+        }
+        .onChange(of: convo.endpoint.requestSettings) { _, _ in
+            clearPhotoDraft()
         }
         .navigationTitle(convo.name)
         .onDisappear { voicePlayback.stop() }
@@ -302,7 +316,11 @@ struct ChatView: View {
         .confirmationDialog("放弃本机待确认消息？", isPresented: $confirmDiscard, titleVisibility: .visible) {
             Button("放弃", role: .destructive) {
                 guard !busy else { return }
+                let discarded = convo.pendingMessage
                 convo.pendingMessage = nil
+                if let discarded, discarded.outgoingPhotoCaption != nil {
+                    PhotoOutbox.local.remove(discarded.id)
+                }
                 errorText = nil
             }
         } message: {
@@ -310,60 +328,94 @@ struct ChatView: View {
         }
     }
 
-    private func sendImage(_ item: PhotosPickerItem) async {
-        defer { photo = nil }
-        guard !busy, syncEnabled, convo.pendingMessage == nil else { return }
-        let id = convo.id
-        let client = ChatClient(settings: convo.endpoint.requestSettings)
-        let caption = draft
-        sendingIDs.insert(id)
-        sendingImage = true
-        errorText = nil
-        defer {
-            sendingIDs.remove(id)
-            sendingImage = false
-        }
-        do {
-            guard let data = try await item.loadTransferable(type: Data.self) else {
-                throw ChatError(message: "无法读取图片")
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if loadingPhoto {
+                ProgressView("正在读取照片…").font(.footnote)
+            } else if let photoDraft, let preview = UIImage(data: photoDraft.jpeg) {
+                HStack(spacing: 8) {
+                    Image(uiImage: preview)
+                        .resizable().scaledToFit()
+                        .frame(width: 62, height: 54)
+                        .accessibilityHidden(true)
+                    Text("待发送照片").font(.footnote)
+                    Button { clearPhotoDraft() } label: { Image(systemName: "xmark.circle.fill") }
+                        .accessibilityLabel("移除待发送照片")
+                }
             }
-            let jpeg = try await Task.detached(priority: .userInitiated) { try Self.compressPhoto(data) }.value
-            try await client.sendImage(jpeg, caption: caption)
-            if draft == caption { draft = "" }
-            refreshHistory()
-        } catch {
-            errorText = (error as? ChatError)?.message ?? "发图失败，请重试"
+            HStack(spacing: 8) {
+                if canChoosePhoto {
+                    PhotosPicker(selection: $photo, matching: .images, preferredItemEncoding: .current) {
+                        Image(systemName: "photo")
+                    }
+                    .accessibilityLabel("选择一张照片")
+                    .disabled(busy || loadingPhoto || convo.pendingMessage != nil)
+                }
+                TextField(photoDraft == nil ? "说点什么…" : "添加说明（可选）", text: $draft, axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(1...4)
+                    .focused($inputFocused)
+                Button {
+                    inputFocused = false
+                    Task { await send() }
+                } label: {
+                    Image(systemName: "paperplane.fill")
+                }
+                .accessibilityLabel("发送")
+                .disabled(busy || loadingPhoto || convo.pendingMessage != nil || !convo.endpoint.requestSettings.isReady
+                          || (photoDraft == nil && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+            }
         }
+        .padding()
     }
 
-    private nonisolated static func compressPhoto(_ data: Data) throws -> Data {
-        // 直接读取带方向校正的缩略图，避免解码整张原图。
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 1600
-        ]
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-            throw ChatError(message: "无法读取图片")
+    private func clearPhotoDraft() {
+        photo = nil
+        photoDraft = nil
+        loadingPhoto = false
+    }
+
+    private func checkPhotoCapability() async {
+        guard let target = photoTarget else { photoEnabledFor = nil; return }
+        let supported = await ChatClient(settings: target).canSendOutgoingPhoto()
+        guard !Task.isCancelled, photoTarget == target else { return }
+        photoEnabledFor = supported ? target : nil
+    }
+
+    private func sendImage(_ selection: PhotosPickerItem) async {
+        guard let target = photoTarget, photoEnabledFor == target else { clearPhotoDraft(); return }
+        photoDraft = nil
+        loadingPhoto = true
+        errorText = nil
+        let result: Result<PhotoPickerPayload?, Error>
+        do { result = .success(try await selection.loadTransferable(type: PhotoPickerPayload.self)) }
+        catch { result = .failure(error) }
+        guard !Task.isCancelled, photo == selection, photoTarget == target else { return }
+        loadingPhoto = false
+        switch result {
+        case .success(.some(let prepared)): photoDraft = prepared
+        case .failure(let error):
+            errorText = (error as? ChatError)?.errorDescription ?? "照片读取失败，请重新选择。"
+        case .success(.none): errorText = "这张照片暂时无法读取，请重新选择。"
         }
-        let image = UIImage(cgImage: thumbnail)
-        for quality in stride(from: 90, through: 10, by: -10) {
-            if let jpeg = image.jpegData(compressionQuality: CGFloat(quality) / 100), jpeg.count <= 700 * 1024 {
-                return jpeg
-            }
-        }
-        throw ChatError(message: "图片太大，请换一张")
+        photo = nil
     }
 
     private func bubble(_ message: ChatMessage) -> some View {
         let expanded = expandedTimes.contains(message.id)
         let formatter = expanded ? Self.fullTimeFormatter : Self.shortTimeFormatter
-        HStack {
+        let issue = convo.replyIssue(for: message.id)
+        return HStack {
             if message.role == .user { Spacer(minLength: 40) }
             VStack(alignment: message.role == .user ? .trailing : .leading, spacing: 2) {
-                Group {
-                    if message.voice?.valid == true {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let image = message.image, image.valid {
+                        FishImageBubble(message: message, image: image, settings: convo.endpoint.requestSettings)
+                            .id(convo.endpoint.requestSettings)
+                    } else if let caption = message.outgoingPhotoCaption {
+                        Label("图片", systemImage: "photo")
+                        if !caption.isEmpty { Text(caption) }
+                    } else if message.voice?.valid == true {
                         VoiceMessageButton(playback: voicePlayback, message: message, settings: convo.endpoint.requestSettings)
                     } else if message.text.count > 240 || message.text.filter(\.isNewline).count >= 8 {
                         let isExpanded = expandedBubbles.contains(message.id)
@@ -383,6 +435,7 @@ struct ChatView: View {
                     } else {
                         Text(message.text)
                     }
+                    if let issue { Text(issue).font(.caption).opacity(0.8) }
                 }
                 .padding(10)
                 .background(message.role == .user ? Color.accentColor.opacity(0.85) : Color(.secondarySystemBackground))
@@ -421,6 +474,28 @@ struct ChatView: View {
         if retry {
             guard let existing = convo.pendingMessage else { return }
             pending = existing
+        } else if let photoDraft {
+            guard canChoosePhoto else {
+                errorText = "此会话暂时不能发图，请先移除照片或重进会话。"
+                return
+            }
+            guard let caption = OutgoingPhoto.caption(draft) else {
+                errorText = "图片说明太长，请缩短后发送。"
+                return
+            }
+            let id = UUID()
+            do { try PhotoOutbox.local.put(photoDraft.jpeg, id: id) }
+            catch {
+                errorText = "无法在本机保留待发送照片，请稍后再试。"
+                return
+            }
+            guard let staged = convo.stagePhoto(caption: caption, id: id) else {
+                PhotoOutbox.local.remove(id)
+                return
+            }
+            pending = staged
+            clearPhotoDraft()
+            draft = ""
         } else {
             guard let staged = convo.stage(draft) else { return }
             pending = staged
@@ -431,13 +506,35 @@ struct ChatView: View {
         sendingIDs.insert(conversationID)
         defer { sendingIDs.remove(conversationID) }
         do {
-            let reply = try await ChatClient(settings: settings).send(history: history, pending: pending,
-                                                                  sync: syncEnabled, threadID: convo.sharedThreadID)
+            let result = try await submit(pending, history: history, settings: settings, threadID: convo.sharedThreadID)
             guard convo.id == conversationID, convo.endpoint.requestSettings == settings else { return }
-            convo.complete(pending.id, result: reply)
+            switch result {
+            case .accepted(let receipt): convo.accept(receipt)
+            case .completed(let reply): convo.complete(pending.id, result: reply)
+            }
         } catch {
-            errorText = error.localizedDescription
+            if convo.id == conversationID, convo.endpoint.requestSettings == settings,
+               convo.pendingMessage?.id == pending.id {
+                if pending.outgoingPhotoCaption != nil, !(error is ChatError) {
+                    errorText = "网络未确认图片是否收到，可以重试。"
+                } else {
+                    errorText = error.localizedDescription
+                }
+            }
         }
+    }
+
+    private func submit(_ pending: ChatMessage, history: [ChatMessage], settings: EndpointSettings,
+                        threadID: UUID?) async throws -> ChatSubmission {
+        let client = ChatClient(settings: settings)
+        if pending.outgoingPhotoCaption != nil {
+            guard syncEnabled else { throw ChatError(message: "这个会话不能同步发图，请先核对会话。") }
+            guard let jpeg = PhotoOutbox.local.get(pending.id) else {
+                throw ChatError(message: "本机找不到待发照片。先确认聊天记录，再放弃并重新选择。")
+            }
+            return .accepted(try await client.submitOutgoingPhoto(pending: pending, jpeg: jpeg, threadID: threadID))
+        }
+        return try await client.submit(history: history, pending: pending, sync: syncEnabled, threadID: threadID)
     }
 }
 

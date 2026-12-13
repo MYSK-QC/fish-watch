@@ -5,7 +5,59 @@ import FoundationNetworking
 
 @main
 enum ChatFlowSmoke {
+    static func asyncSendReceipt() throws {
+        var chat = Conversation(name: "Async", endpoint: ConvoEndpoint(baseURL: "https://test.invalid", token: "fake", model: "ake"))
+        let out = chat.stage("hello")!
+        let thread = UUID()
+        let client = ChatClient(settings: chat.endpoint.requestSettings)
+        let asyncRequest = try client.makeRequest(history: [], pending: out, sync: true, threadID: thread, preferAsync: true)
+        let legacyRequest = try client.makeRequest(history: [], pending: out, sync: false, preferAsync: true)
+        precondition(asyncRequest.value(forHTTPHeaderField: "Prefer") == "respond-async")
+        precondition(legacyRequest.value(forHTTPHeaderField: "Prefer") == nil)
+
+        let data = try JSONSerialization.data(withJSONObject: ["thread_id": thread.uuidString,
+            "message_id": out.id.uuidString, "at_ms": 1700000000000])
+        let result = try ChatClient.decodeSubmission(data, status: 202, pending: out.id, threadID: thread, preferAsync: true)
+        guard case .accepted(let receipt) = result else { fatalError("Expected receipt") }
+        precondition((try? ChatClient.decodeSubmission(data, status: 202, pending: UUID(),
+                                                       threadID: thread, preferAsync: true)) == nil)
+        precondition((try? ChatClient.decodeSubmission(data, status: 202, pending: out.id,
+                                                       threadID: UUID(), preferAsync: true)) == nil)
+        precondition(chat.accept(receipt))
+        precondition(!chat.accept(receipt))
+        precondition(chat.pendingMessage == nil && chat.timeline.map(\.id) == [out.id] && chat.isAwaitingReply)
+        var reopened = try JSONDecoder().decode(Conversation.self, from: JSONEncoder().encode(chat))
+        precondition(reopened.isAwaitingReply && reopened.pendingMessage == nil)
+        precondition(reopened.stage("follow-up") != nil)
+        let sent = HistoryMessage(id: out.id, cursor: 1, role: .user, text: "hello", atMS: 1700000000000,
+                                  proactive: false, asyncSend: true)
+        let reply = HistoryMessage(id: UUID(), cursor: 2, role: .assistant, text: "later",
+                                   atMS: 1700000120000, proactive: false, replyTo: out.id)
+        reopened.mergeHistory(HistoryPage(threadID: thread, messages: [sent, reply], hasMore: false))
+        precondition(reopened.messages.map(\.id) == [out.id, reply.id] && !reopened.isAwaitingReply)
+        precondition(reopened.pendingMessage?.text == "follow-up")
+
+        var lostAck = Conversation(name: "Lost ACK", endpoint: chat.endpoint)
+        let awaiting = lostAck.stage("hello")!
+        let row = HistoryMessage(id: awaiting.id, cursor: 1, role: .user, text: "hello", atMS: 1700000000000,
+                                 proactive: false, asyncSend: true)
+        lostAck.mergeHistory(HistoryPage(threadID: thread, messages: [row], hasMore: false))
+        precondition(lostAck.pendingMessage == nil && lostAck.isAwaitingReply)
+        let fetch = client.makeHistoryRequest(after: 1, threadID: thread, awaiting: [awaiting.id])!
+        precondition(fetch.url?.query?.contains("awaiting=" + awaiting.id.uuidString.lowercased()) == true)
+        lostAck.mergeHistory(HistoryPage(threadID: thread, messages: [], hasMore: false,
+            replyStatuses: [ReplyStatus(id: awaiting.id, state: "unconfirmed")]))
+        precondition(!lostAck.isAwaitingReply && lostAck.replyIssue(for: awaiting.id) != nil)
+        precondition(lostAck.messages.count == 1 && lostAck.pendingMessage == nil)
+
+        let old = Data(#"{"choices":[{"message":{"content":"legacy reply"}}]}"#.utf8)
+        let legacy = try ChatClient.decodeSubmission(old, status: 200, pending: out.id, threadID: nil, preferAsync: true)
+        guard case .completed(let answer) = legacy, answer.text == "legacy reply" else { fatalError("Legacy reply lost") }
+    }
+
     static func main() throws {
+        try PhotoSendSmoke.run()
+        try asyncSendReceipt()
         let suite = "fishwatch-smoke-" + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -32,6 +84,7 @@ enum ChatFlowSmoke {
         let firstBody = try JSONSerialization.jsonObject(with: first.httpBody!) as! [String: Any]
         let retryBody = try JSONSerialization.jsonObject(with: retry.httpBody!) as! [String: Any]
         precondition(first.url?.absoluteString == "https://first.invalid/v1/chat/completions")
+        precondition(first.timeoutInterval == 300)
         precondition(firstBody["client_msg_id"] as? String == pending.id.uuidString)
         precondition(retryBody["client_msg_id"] as? String == pending.id.uuidString)
         precondition((retryBody["messages"] as? [[String: String]])?.count == 1)
@@ -63,16 +116,27 @@ enum ChatFlowSmoke {
         precondition(request.url?.absoluteString == "https://first.invalid/v1/inbox?model=su&after=7")
         precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic")
         precondition(ChatClient(settings: EndpointSettings(baseURL: "http://external.invalid", token: "x", model: "su")).makeInboxRequest(after: 0) == nil)
-        precondition(ChatClient(settings: EndpointSettings(baseURL: "https://first.invalid", token: "x", model: "lead")).makeInboxRequest(after: 0) == nil)
+        let leadClient = ChatClient(settings: EndpointSettings(baseURL: "https://first.invalid", token: "x", model: "lead"))
+        let leadPending = ChatMessage(role: .user, text: "运维回执测试")
+        let leadSend = try leadClient.makeRequest(history: [], pending: leadPending, sync: true, preferAsync: true)
+        precondition(leadSend.value(forHTTPHeaderField: "Prefer") == "respond-async")
+        let leadBody = try JSONSerialization.jsonObject(with: leadSend.httpBody!) as! [String: Any]
+        precondition(leadBody["model"] as? String == "lead" && leadBody["fishwatch_sync"] as? Bool == true)
+        precondition(leadClient.makeHistoryRequest(after: 0, threadID: nil)?.url?.query?.contains("model=lead") == true)
+        let unmappedModel = ChatClient(settings: EndpointSettings(baseURL: "https://first.invalid", token: "x", model: "other"))
+        precondition(unmappedModel.makeHistoryRequest(after: 0, threadID: nil) == nil)
+        let unmappedSend = try unmappedModel.makeRequest(history: [], pending: leadPending, sync: true, preferAsync: true)
+        precondition(unmappedSend.value(forHTTPHeaderField: "Prefer") == nil)
         let incomingID = UUID()
-        let event = ProactiveInboxMessage(id: incomingID, cursor: 21, text: "A note she sent first", atMS: 1700000000000)
+        let older = su.messages.map(\.at).min()!.timeIntervalSince1970 * 1_000 - 1_000
+        let event = ProactiveInboxMessage(id: incomingID, cursor: 21, text: "A note she sent first", atMS: older)
         let nextPending = su.stage("Reply while syncing")!
         su.mergeInbox([event, event])
         precondition(su.inboxCursor == 21 && su.pendingMessage?.id == nextPending.id)
         precondition(su.messages.filter { $0.id == incomingID }.count == 1)
         precondition(su.messages.last?.role == .assistant && ake.messages.isEmpty)
         let restoredInbox = try JSONDecoder().decode(Conversation.self, from: JSONEncoder().encode(su))
-        precondition(restoredInbox.inboxCursor == 21 && restoredInbox.messages.last?.id == incomingID)
+        precondition(restoredInbox.inboxCursor == 21 && restoredInbox.messages.first?.id == incomingID)
         precondition(su.complete(nextPending.id, reply: "test reply"))
         precondition(su.messages.contains { $0.id == incomingID })
         var phone = Conversation(name: "Test", endpoint: su.endpoint)
@@ -109,6 +173,44 @@ enum ChatFlowSmoke {
         let voiceReq = client.makeVoiceRequest(id: voice.id)
         precondition(voiceReq?.url?.path == "/v1/voice")
         precondition(voiceReq?.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic")
-        print("FishWatch chat smoke checks passed")
+        let pictureID = UUID()
+        let pictureJSON = """
+        {"id":"\(pictureID.uuidString)","cursor":5,"role":"assistant","text":"[图片]","at_ms":1700000002000,"proactive":true,"image":{"thumb":{"bytes":1234,"width":320,"height":240},"detail":{"bytes":24680,"width":1440,"height":1080}}}
+        """
+        let picture = try JSONDecoder().decode(HistoryMessage.self, from: Data(pictureJSON.utf8))
+        precondition(picture.local.image?.thumb.width == 320)
+        watch.mergeInbox([ProactiveInboxMessage(id: pictureID, cursor: 22, text: "[图片]", atMS: picture.atMS)])
+        precondition(watch.messages.last?.image == nil)
+        watch.mergeHistory(HistoryPage(threadID: threadID, messages: [picture], hasMore: false))
+        precondition(watch.messages.filter { $0.id == pictureID }.count == 1)
+        let watchReopened = try JSONDecoder().decode(Conversation.self, from: JSONEncoder().encode(watch))
+        precondition(watchReopened.messages.last?.image?.detail.width == 1440)
+        let badPicture = pictureJSON.replacingOccurrences(of: "\"width\":320", with: "\"width\":99999")
+        let invalid = try JSONDecoder().decode(HistoryMessage.self, from: Data(badPicture.utf8))
+        precondition(invalid.local.image == nil)
+        let detail = client.makeImageRequest(id: pictureID, variant: .detail)
+        precondition(detail?.url?.path == "/v1/image")
+        precondition(detail?.url?.query?.contains("variant=detail") == true)
+        precondition(detail?.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic")
+        precondition(ChatClient(settings: EndpointSettings(baseURL: "http://example.invalid", token: "x", model: "ake")).makeImageRequest(id: pictureID, variant: .thumb) == nil)
+        precondition(PushRegistrationPolicy.action(permission: .undecided, active: true, hasRoute: true) == .requestPermission)
+        precondition(PushRegistrationPolicy.action(permission: .undecided, active: false, hasRoute: true) == .deferUntilReady)
+        precondition(PushRegistrationPolicy.action(permission: .undecided, active: true, hasRoute: false) == .deferUntilReady)
+        precondition(PushRegistrationPolicy.action(permission: .allowed, active: true, hasRoute: true) == .register)
+        precondition(PushRegistrationPolicy.action(permission: .blocked, active: true, hasRoute: true) == .blocked)
+        let watchPush = PushDestination(threadID: threadID, model: "ake")
+        let watchRoute = PushNavigationPolicy.Route(conversationID: ake.id, destination: watchPush)
+        let sameThreadWrongModel = PushNavigationPolicy.Route(
+            conversationID: su.id, destination: PushDestination(threadID: threadID, model: "su"))
+        let sameModelWrongThread = PushNavigationPolicy.Route(
+            conversationID: su.id, destination: PushDestination(threadID: UUID(), model: "ake"))
+        let ambiguousRoute = PushNavigationPolicy.Route(conversationID: su.id, destination: watchPush)
+        precondition(PushNavigationPolicy.target(for: watchPush, routes: [watchRoute], ready: false) == nil)
+        precondition(PushNavigationPolicy.target(for: nil, routes: [watchRoute], ready: true) == nil)
+        precondition(PushNavigationPolicy.target(for: watchPush, routes: [], ready: true) == nil)
+        precondition(PushNavigationPolicy.target(for: watchPush, routes: [sameThreadWrongModel, sameModelWrongThread], ready: true) == nil)
+        precondition(PushNavigationPolicy.target(for: watchPush, routes: [sameThreadWrongModel, watchRoute], ready: true) == ake.id)
+        precondition(PushNavigationPolicy.target(for: watchPush, routes: [watchRoute, ambiguousRoute], ready: true) == nil)
+        print("FishWatch chat, notification routing, and registration smoke checks passed")
     }
 }

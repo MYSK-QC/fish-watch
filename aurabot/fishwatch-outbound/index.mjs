@@ -29,52 +29,6 @@ async function readClip(file) {
   } finally { await handle.close(); }
 }
 
-async function readImage(file) {
-  const ext = typeof file === 'string' ? extname(file).slice(1).toLowerCase() : '';
-  const format = ext === 'jpeg' ? 'jpg' : ext;
-  if (format !== 'jpg' && format !== 'png') return null;
-  const handle = await open(file, 'r');
-  try {
-    const st = await handle.stat();
-    if (!st.isFile() || st.size <= 0 || st.size > 4 * 1024 * 1024) return null;
-    const bytes = Buffer.alloc(st.size + 1);
-    let count = 0;
-    while (count < bytes.length) {
-      const r = await handle.read(bytes, count, bytes.length - count, count);
-      if (!r.bytesRead) break;
-      count += r.bytesRead;
-    }
-    if (count !== st.size) return null;
-    return { format, base64: bytes.subarray(0, count).toString('base64') };
-  } finally { await handle.close(); }
-}
-
-async function sendEnvelope({ fetchImpl, token, url, envelope }) {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let response;
-    try {
-      response = await fetchImpl(url, {
-        method: 'POST',
-        redirect: 'error',
-        headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-        body: JSON.stringify(envelope),
-        signal: AbortSignal.timeout(10000),
-      });
-    } catch { continue; }
-    if (response.status >= 500) {
-      await response.body?.cancel().catch(() => {});
-      continue;
-    }
-    if (!response.ok) return null;
-    try {
-      const record = await response.json();
-      if (record.accepted !== true || typeof record.msg_id !== 'string') continue;
-      return record;
-    } catch {}
-  }
-  return null;
-}
-
 export function createDispatcher({ fetchImpl = fetch, getToken, remember, getVoice, onHistoryError = () => {} }) {
   return async ({ text, eventId = randomUUID() } = {}) => {
     const token = getToken();
@@ -127,26 +81,6 @@ export function createDispatcher({ fetchImpl = fetch, getToken, remember, getVoi
   };
 }
 
-export function createImageDispatcher({ fetchImpl = fetch, getToken, remember, onHistoryError = () => {} }) {
-  return async ({ file, text, eventId = randomUUID() } = {}) => {
-    const token = getToken();
-    const body = typeof text === 'string' ? text.trim() : '';
-    if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{24,256}$/.test(token) || !body || body.length > 1000) {
-      return { ok: false };
-    }
-    let image;
-    try { image = await readImage(file); } catch { image = null; }
-    if (!image) return { ok: false };
-    const record = await sendEnvelope({
-      fetchImpl, token, url: receiverURL + '-image',
-      envelope: { event_id: eventId, text: body, image },
-    });
-    if (!record) return { ok: false };
-    try { await remember?.({ id: record.msg_id, text: body }); } catch { onHistoryError(); }
-    return { ok: true };
-  };
-}
-
 export function setup(api) {
   let speaking = false;
   const deliver = createDispatcher({
@@ -167,12 +101,6 @@ export function setup(api) {
     onHistoryError: () => api.log.warn('FishWatch 已收件，手表对话上下文未保存'),
   });
 
-  const deliverImage = createImageDispatcher({
-    getToken: () => process.env.FISHWATCH_WRITER_TOKEN,
-    remember: row => api.use('watchapi')?.rememberProactive?.(row),
-    onHistoryError: () => api.log.warn('FishWatch 已收件，手表对话上下文未保存'),
-  });
-
   const sendTool = api.defineTool({
     name: 'fishwatch_send',
     description: '给主人的 FishWatch 手表发一条消息（不经过 QQ）',
@@ -184,23 +112,9 @@ export function setup(api) {
     },
   });
 
-  const sendImageTool = api.defineTool({
-    name: 'fishwatch_send_image',
-    description: '把本机的一张图片发到主人的 FishWatch 手表（jpg 或 png，4MB 以内）',
-    properties: {
-      path: { type: 'string', description: '图片在本机的绝对路径' },
-      text: { type: 'string', description: '配一句话，说明这张图是什么，150 字以内' },
-    },
-    required: ['path', 'text'],
-    execute: async ({ path, text }) => {
-      const r = await deliverImage({ file: path, text });
-      return r.ok ? { ok: true, message: '图片已发到鱼信' } : { ok: false, message: '图片发送失败' };
-    },
-  });
+  api.tool(where => (where && where.chat && where.chat.kind === 'private' ? [sendTool] : []));
 
-  api.tool(where => (where && where.chat && where.chat.kind === 'private' ? [sendTool, sendImageTool] : []));
-
-  return { dispatch: deliver, dispatchImage: deliverImage };
+  return { dispatch: deliver };
 }
 
 export default { ...def, setup };
