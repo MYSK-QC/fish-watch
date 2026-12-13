@@ -36,7 +36,7 @@ struct HistoryMessage: Decodable {
     }
 
     var local: ChatMessage {
-        ChatMessage(role: role, text: text, at: Date(timeIntervalSince1970: atMS / 1000), id: id, voice: voice, image: proactive ? image : nil)
+        ChatMessage(role: role, text: text, at: Date(timeIntervalSince1970: atMS / 1000), id: id, voice: voice, image: role == .user || proactive ? image : nil)
     }
 }
 
@@ -83,6 +83,7 @@ struct ChatClient {
 
     func makeRequest(history: [ChatMessage], pending: ChatMessage, sync: Bool = false, threadID: UUID? = nil,
                      preferAsync: Bool = false) throws -> URLRequest {
+        guard pending.outgoingPhotoCaption == nil else { throw ChatError(message: "图片必须从发图入口发送。") }
         guard var base = URLComponents(string: settings.baseURL),
               let scheme = base.scheme?.lowercased(), ["https", "http"].contains(scheme),
               let host = base.host, !host.isEmpty, base.user == nil, base.password == nil else {
@@ -159,7 +160,7 @@ struct ChatClient {
         return try JSONDecoder().decode(InboxPage.self, from: data).messages
     }
 
-    private func serviceRequest(_ endpoint: String, query: [URLQueryItem] = []) -> URLRequest? {
+    func serviceRequest(_ endpoint: String, query: [URLQueryItem] = []) -> URLRequest? {
         guard var base = inboxBase else { return nil }
         base.percentEncodedPath = String(base.percentEncodedPath.dropLast("inbox".count)) + endpoint
         base.queryItems = query.isEmpty ? nil : query

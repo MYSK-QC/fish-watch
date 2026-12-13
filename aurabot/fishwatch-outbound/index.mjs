@@ -147,12 +147,6 @@ export function setup(api) {
     onHistoryError: () => api.log.warn('FishWatch 已收件，手表对话上下文未保存'),
   });
 
-  const deliverImage = createImageDispatcher({
-    getToken: () => process.env.FISHWATCH_WRITER_TOKEN,
-    remember: row => api.use('watchapi')?.rememberProactive?.(row),
-    onHistoryError: () => api.log.warn('FishWatch 已收件，手表对话上下文未保存'),
-  });
-
   const sendTool = api.defineTool({
     name: 'fishwatch_send',
     description: '给主人的 FishWatch 手表发一条消息（不经过 QQ）',
@@ -166,7 +160,7 @@ export function setup(api) {
 
   api.tool(where => (where && where.chat && where.chat.kind === 'private' ? [sendTool] : []));
 
-  return { dispatch: deliver, dispatchImage: deliverImage };
+  return { dispatch: deliver };
 }
 
 export default { ...def, setup };

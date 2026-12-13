@@ -41,8 +41,9 @@ struct Conversation: Identifiable, Codable, Equatable {
               sharedThreadID == nil || sharedThreadID == receipt.threadID else { return false }
         sharedThreadID = receipt.threadID
         if !messages.contains(where: { $0.id == receipt.messageID }) {
-            messages.append(ChatMessage(role: .user, text: pendingMessage.text,
-                                        at: Date(timeIntervalSince1970: receipt.atMS / 1000), id: receipt.messageID))
+            var sent = pendingMessage
+            sent.at = Date(timeIntervalSince1970: receipt.atMS / 1000)
+            messages.append(sent)
         }
         self.pendingMessage = nil
         expectReply(receipt.messageID)
@@ -54,10 +55,16 @@ struct Conversation: Identifiable, Codable, Equatable {
         guard sharedThreadID == nil || sharedThreadID == page.threadID else { return }
         sharedThreadID = page.threadID
         for row in page.messages where row.cursor > (historyCursor ?? 0) {
+            if let staged = pendingMessage, staged.id == row.id, staged.outgoingPhotoCaption != nil,
+               row.role != .user || row.asyncSend != true || row.image?.valid != true {
+                // A text echo is not proof that the gateway accepted this image.
+                historyCursor = row.cursor
+                continue
+            }
             let incoming = row.local
             if let index = messages.firstIndex(where: { $0.id == row.id }) {
                 // An older client may have stored just the fallback message from its inbox.
-                if messages[index].role == .assistant, let image = incoming.image {
+                if messages[index].role == incoming.role, let image = incoming.image {
                     messages[index].image = image
                 }
             } else {
@@ -140,6 +147,14 @@ struct Conversation: Identifiable, Codable, Equatable {
     }
 
     var canChangeEndpoint: Bool { messages.isEmpty && pendingMessage == nil }
+
+    mutating func stagePhoto(caption: String, id: UUID) -> ChatMessage? {
+        guard pendingMessage == nil, let caption = OutgoingPhoto.caption(caption) else { return nil }
+        var message = ChatMessage(role: .user, text: caption.isEmpty ? "[图片]" : caption, id: id)
+        message.outgoingPhotoCaption = caption
+        pendingMessage = message
+        return message
+    }
 
     mutating func stage(_ text: String) -> ChatMessage? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
