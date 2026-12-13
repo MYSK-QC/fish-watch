@@ -19,6 +19,18 @@ enum OutgoingPhoto {
     }
 }
 
+enum OutgoingPhotoAvailability: Equatable {
+    case available, notConfigured, notSupported, accessDenied, timedOut, offline
+    case redirected, incompatible, rateLimited, serverUnavailable
+
+    var isTemporary: Bool {
+        switch self {
+        case .timedOut, .offline, .serverUnavailable: return true
+        default: return false
+        }
+    }
+}
+
 extension ChatClient {
     func makeOutgoingPhotoCapabilitiesRequest() -> URLRequest? {
         serviceRequest("fishwatch/capabilities", query: [URLQueryItem(name: "model", value: settings.model)])
@@ -57,17 +69,40 @@ extension ChatClient {
         return request
     }
 
-    static func decodeOutgoingPhotoCapability(_ data: Data, status: Int) -> Bool {
+    static func outgoingPhotoAvailability(_ data: Data, status: Int) -> OutgoingPhotoAvailability {
         struct Capability: Decodable { let outgoing_image: Bool }
-        guard status == 200, let payload = try? JSONDecoder().decode(Capability.self, from: data) else { return false }
-        return payload.outgoing_image
+        switch status {
+        case 200:
+            guard let payload = try? JSONDecoder().decode(Capability.self, from: data) else { return .incompatible }
+            return payload.outgoing_image ? .available : .notSupported
+        case 300...399: return .redirected
+        case 401, 403: return .accessDenied
+        case 404, 405, 501: return .notSupported
+        case 429: return .rateLimited
+        case 500...599: return .serverUnavailable
+        default: return .incompatible
+        }
+    }
+
+    static func decodeOutgoingPhotoCapability(_ data: Data, status: Int) -> Bool {
+        outgoingPhotoAvailability(data, status: status) == .available
+    }
+
+    func checkOutgoingPhotoAvailability() async -> OutgoingPhotoAvailability {
+        guard let request = makeOutgoingPhotoCapabilitiesRequest() else { return .notConfigured }
+        do {
+            let (data, response) = try await GatewayNoRedirectTransport.session.data(for: request)
+            return Self.outgoingPhotoAvailability(data, status: (response as? HTTPURLResponse)?.statusCode ?? 0)
+        } catch let error as URLError where error.code == .timedOut {
+            return .timedOut
+        } catch {
+            return .offline
+        }
     }
 
     func canSendOutgoingPhoto() async -> Bool {
-        guard let request = makeOutgoingPhotoCapabilitiesRequest(),
-              let result = try? await GatewayNoRedirectTransport.session.data(for: request),
-              !Task.isCancelled else { return false }
-        return Self.decodeOutgoingPhotoCapability(result.0, status: (result.1 as? HTTPURLResponse)?.statusCode ?? 0)
+        let result = await checkOutgoingPhotoAvailability()
+        return !Task.isCancelled && result == .available
     }
 
     func submitOutgoingPhoto(pending: ChatMessage, jpeg: Data, threadID: UUID?) async throws -> MessageReceipt {

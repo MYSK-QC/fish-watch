@@ -190,7 +190,10 @@ private struct WatchChatView: View {
     @State private var readingMessage: ChatMessage?
     @State private var photoSelection: PhotosPickerItem?
     @State private var photoDraft: PhotoPickerPayload?
-    @State private var photoEnabledFor: EndpointSettings?
+    @State private var checkedPhotoCapability: PhotoCheck?
+    @State private var photoAvailability: OutgoingPhotoAvailability?
+    @State private var photoCheckAttempt = 0
+    @State private var showPhotoStatus = false
     @State private var loadingPhoto = false
     @State private var photoError: String?
     @State private var confirmPhotoDiscard = false
@@ -204,8 +207,36 @@ private struct WatchChatView: View {
     private var thread: Conversation? { chats.threads[id] }
     private var busy: Bool { chats.sending.contains(id) }
     private var ready: Bool { conversation.endpoint.requestSettings.isReady }
+    private struct PhotoCheck: Equatable {
+        let target: EndpointSettings?
+        let attempt: Int
+    }
+
     private var photoTarget: EndpointSettings? { syncEnabled && ready ? conversation.endpoint.requestSettings : nil }
-    private var canPickPhoto: Bool { photoTarget != nil && photoTarget == photoEnabledFor }
+    private var photoCheck: PhotoCheck { PhotoCheck(target: photoTarget, attempt: photoCheckAttempt) }
+    private var canPickPhoto: Bool {
+        photoTarget != nil && checkedPhotoCapability == photoCheck && photoAvailability == .available
+    }
+    private var canOpenPhotoPicker: Bool { canPickPhoto && thread?.sharedThreadID != nil }
+
+    private var photoStatusText: String {
+        guard ready else { return "请先在 iPhone 的鱼信里配置这个会话。" }
+        guard syncEnabled else { return "这个会话不走共享记录。请在手表上打开和 iPhone 一样的原会话。" }
+        guard checkedPhotoCapability == photoCheck, let photoAvailability else { return "正在确认网关能不能发图。" }
+        switch photoAvailability {
+        case .available:
+            return thread?.sharedThreadID == nil ? "网关支持发图，但手表还没同步到共享会话。请打开 iPhone 上的鱼信，再重试。" : "这个会话可以发图。"
+        case .notConfigured: return "当前配置没有可用的共享发图接口。"
+        case .notSupported: return "网关没有为这个会话开放发图。"
+        case .accessDenied: return "网关拒绝了手表的发图检查。请在 iPhone 核对这个会话的连接，再重试。"
+        case .timedOut: return "手表检查发图时等不到网关回执。"
+        case .offline: return "手表没有连上发图接口。可以靠近已联网的 iPhone 后重试。"
+        case .redirected: return "发图接口要求跳转。为了保护令牌，鱼信没有跟过去。"
+        case .incompatible: return "发图接口返回的内容无法识别。"
+        case .rateLimited: return "发图检查太频繁，稍后再试。"
+        case .serverUnavailable: return "发图接口暂时不可用，文字消息不受影响。"
+        }
+    }
     private var canCompose: Bool { ready && !busy && !loadingPhoto && thread?.pendingMessage == nil }
     private var photoPreview: CGImage? {
         guard let data = photoDraft?.jpeg,
@@ -263,12 +294,18 @@ private struct WatchChatView: View {
                     .padding(.horizontal)
             }
         }
-        .task(id: photoTarget) {
-            guard let target = photoTarget else { photoEnabledFor = nil; return }
-            let allowed = await ChatClient(settings: target).canSendOutgoingPhoto()
-            guard !Task.isCancelled, target == photoTarget else { return }
-            photoEnabledFor = allowed ? target : nil
+        .alert("手表发图", isPresented: $showPhotoStatus) {
+            if photoTarget != nil {
+                Button("重新检查") {
+                    PhoneLink.shared.requestSync()
+                    photoCheckAttempt &+= 1
+                }
+            }
+            Button("关闭", role: .cancel) {}
+        } message: {
+            Text(photoStatusText)
         }
+        .task(id: photoCheck) { await refreshPhotoCapability() }
         .task(id: photoSelection) {
             if let photoSelection { await preparePhoto(photoSelection) }
         }
@@ -366,12 +403,17 @@ private struct WatchChatView: View {
                     .onSubmit { sendDraft() }
                     .accessibilityLabel("键盘输入")
                     .disabled(!canCompose)
-                if canPickPhoto {
+                if canOpenPhotoPicker {
                     PhotosPicker(selection: $photoSelection, matching: .images, preferredItemEncoding: .current) {
                         Image(systemName: "photo")
                     }
                     .accessibilityLabel("选择照片")
-                    .disabled(!canCompose || thread?.sharedThreadID == nil)
+                    .disabled(!canCompose)
+                } else if ready {
+                    Button { showPhotoStatus = true } label: {
+                        Image(systemName: "info.circle").font(.footnote)
+                    }
+                    .accessibilityLabel("查看发图状态")
                 }
                 Button { sendDraft() } label: {
                     Image(systemName: "paperplane.fill").font(.footnote)
@@ -386,10 +428,29 @@ private struct WatchChatView: View {
         .background(.regularMaterial)
     }
 
+    private func refreshPhotoCapability() async {
+        let check = photoCheck
+        guard let target = check.target else { return }
+        let client = ChatClient(settings: target)
+        var result = await client.checkOutgoingPhotoAvailability()
+        guard !Task.isCancelled, check == photoCheck else { return }
+
+        // Retry only transient failures and only once per check. Never retry a denial automatically.
+        if result.isTemporary {
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            guard !Task.isCancelled, check == photoCheck else { return }
+            result = await client.checkOutgoingPhotoAvailability()
+        }
+
+        guard !Task.isCancelled, check == photoCheck else { return }
+        photoAvailability = result
+        checkedPhotoCapability = check
+    }
+
     private func sendDraft() {
         guard canCompose else { return }
         let bytes = photoDraft?.jpeg
-        if bytes != nil && !canPickPhoto {
+        if bytes != nil && !canOpenPhotoPicker {
             photoError = "当前会话未确认可以发图。"
             return
         }
@@ -406,7 +467,7 @@ private struct WatchChatView: View {
     }
 
     private func preparePhoto(_ selection: PhotosPickerItem) async {
-        guard let target = photoTarget, target == photoEnabledFor else { clearPhoto(); return }
+        guard canOpenPhotoPicker, let target = photoTarget else { clearPhoto(); return }
         loadingPhoto = true
         photoDraft = nil
         photoError = nil
