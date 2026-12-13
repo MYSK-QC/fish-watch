@@ -94,7 +94,8 @@ struct ConversationListView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        conversations.append(Conversation(name: "新对话"))
+                        let base = GatewayTransition.configured?.destination ?? ""
+                        conversations.append(Conversation(name: "新对话", endpoint: ConvoEndpoint(baseURL: base)))
                         save()
                     } label: {
                         Image(systemName: "plus")
@@ -210,7 +211,20 @@ struct ChatView: View {
     private var busy: Bool { sendingIDs.contains(convo.id) }
     @State private var errorText: String?
     @State private var showSettings = false
+    @State private var expandedTimes: Set<UUID> = []
+    @State private var expandedMessages: Set<UUID> = []
     @FocusState private var inputFocused: Bool
+
+    private static let shortTimeFormatter = makeTimeFormatter("HH:mm")
+    private static let fullTimeFormatter = makeTimeFormatter("yyyy-MM-dd HH:mm")
+
+    private static func makeTimeFormatter(_ format: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = format
+        return formatter
+    }
 
     private var photoTarget: EndpointSettings? {
         syncEnabled ? convo.endpoint.requestSettings : nil
@@ -374,32 +388,61 @@ struct ChatView: View {
         let issue = convo.replyIssue(for: message.id)
         return HStack {
             if message.role == .user { Spacer(minLength: 40) }
-            Group {
-                if let image = message.image, image.valid {
-                    VStack(alignment: .leading, spacing: 4) {
-                        FishImageBubble(message: message, image: image, settings: convo.endpoint.requestSettings)
-                            .id(convo.endpoint.requestSettings)
-                        if let issue { Text(issue).font(.caption).opacity(0.8) }
-                    }
-                } else if message.voice?.valid == true {
-                    VoiceMessageButton(playback: voicePlayback, message: message, settings: convo.endpoint.requestSettings)
-                } else {
-                    VStack(alignment: .leading, spacing: 4) {
-                        if let caption = message.outgoingPhotoCaption {
-                            Label("图片", systemImage: "photo")
-                            if !caption.isEmpty { Text(caption) }
-                        } else {
-                            Text(message.text)
+            VStack(alignment: message.role == .user ? .trailing : .leading, spacing: 2) {
+                Group {
+                    if let image = message.image, image.valid {
+                        VStack(alignment: .leading, spacing: 4) {
+                            FishImageBubble(message: message, image: image, settings: convo.endpoint.requestSettings)
+                                .id(convo.endpoint.requestSettings)
+                            if let issue { Text(issue).font(.caption).opacity(0.8) }
                         }
-                        if let issue { Text(issue).font(.caption).opacity(0.8) }
+                    } else if message.voice?.valid == true {
+                        VoiceMessageButton(playback: voicePlayback, message: message, settings: convo.endpoint.requestSettings)
+                    } else {
+                        VStack(alignment: .leading, spacing: 4) {
+                            if let caption = message.outgoingPhotoCaption {
+                                Label("图片", systemImage: "photo")
+                                if !caption.isEmpty { Text(caption) }
+                            } else {
+                                plainMessage(message)
+                            }
+                            if let issue { Text(issue).font(.caption).opacity(0.8) }
+                        }
                     }
                 }
+                    .padding(10)
+                    .background(message.role == .user ? Color.accentColor.opacity(0.85) : Color(.secondarySystemBackground))
+                    .foregroundStyle(message.role == .user ? .white : .primary)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                Button {
+                    inputFocused = false
+                    if expandedTimes.contains(message.id) { expandedTimes.remove(message.id) }
+                    else { expandedTimes.insert(message.id) }
+                } label: {
+                    Text((expandedTimes.contains(message.id) ? Self.fullTimeFormatter : Self.shortTimeFormatter).string(from: message.at))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("切换完整日期")
             }
-                .padding(10)
-                .background(message.role == .user ? Color.accentColor.opacity(0.85) : Color(.secondarySystemBackground))
-                .foregroundStyle(message.role == .user ? .white : .primary)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             if message.role == .assistant { Spacer(minLength: 40) }
+        }
+    }
+
+    @ViewBuilder
+    private func plainMessage(_ message: ChatMessage) -> some View {
+        if message.text.count > 240 || message.text.filter(\.isNewline).count >= 8 {
+            let expanded = expandedMessages.contains(message.id)
+            Text(message.text).lineLimit(expanded ? nil : 6)
+            Button(expanded ? "收起" : "展开") {
+                if expanded { expandedMessages.remove(message.id) }
+                else { expandedMessages.insert(message.id) }
+            }
+            .font(.caption)
+            .buttonStyle(.plain)
+        } else {
+            Text(message.text)
         }
     }
 
@@ -488,6 +531,9 @@ struct ConversationSettingsView: View {
     @State private var base = ""
     @State private var token = ""
     @State private var model = ""
+    @State private var showGatewayMove = false
+    @State private var movingGateway = false
+    @State private var gatewayMoveError: String?
 
     var body: some View {
         Form {
@@ -503,7 +549,16 @@ struct ConversationSettingsView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
             }
-            .disabled(!convo.canChangeEndpoint)
+            .disabled(!convo.canChangeEndpoint || movingGateway)
+            if let transition = GatewayTransition.configured, transition.candidate(for: convo) != nil {
+                Section("自用网关") {
+                    Button(movingGateway ? "正在核对原会话…" : "切换到新服务器") { showGatewayMove = true }
+                        .disabled(movingGateway)
+                }
+            }
+            if let gatewayMoveError {
+                Section { Text(gatewayMoveError).font(.footnote).foregroundStyle(.red) }
+            }
             Section {
                 Button("保存并返回") {
                     convo.name = name.isEmpty ? convo.name : name
@@ -515,19 +570,55 @@ struct ConversationSettingsView: View {
                     }
                     dismiss()
                 }
+                .disabled(movingGateway)
                 Text(convo.canChangeEndpoint
                      ? "每个对话可以填不同的地址和模型；地址填到 /v1 为止。"
-                     : "已有聊天记录或待确认消息。更换接口、令牌或模型时，请返回列表新建对话。")
+                     : "已有记录的会话不会随默认地址变化。可用时，使用自用网关的切换入口保留记录。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
         }
         .navigationTitle("对话设置")
+        .interactiveDismissDisabled(movingGateway)
+        .confirmationDialog("切换当前会话的服务器？", isPresented: $showGatewayMove, titleVisibility: .visible) {
+            Button("验证并切换") {
+                guard let transition = GatewayTransition.configured else { return }
+                Task { await moveGateway(through: transition) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将用当前令牌核对新服务器上的原会话与发图权限。验证失败就保留旧地址，聊天记录不会被删除。")
+        }
         .onAppear {
             name = convo.name
             base = convo.endpoint.baseURL
             token = convo.endpoint.token
             model = convo.endpoint.model
+        }
+    }
+
+    @MainActor
+    private func moveGateway(through transition: GatewayTransition) async {
+        guard !movingGateway else { return }
+        movingGateway = true
+        gatewayMoveError = nil
+        defer { movingGateway = false }
+        let before = convo
+        do {
+            let endpoint = try await transition.verify(before)
+            guard !Task.isCancelled, convo.id == before.id, convo.endpoint == before.endpoint,
+                  convo.sharedThreadID == before.sharedThreadID, convo.historyCursor == before.historyCursor,
+                  transition.candidate(for: convo) != nil else {
+                gatewayMoveError = "会话刚有变化，已保留旧地址。请稍后重试。"
+                return
+            }
+            var updated = convo
+            updated.endpoint = endpoint
+            convo = updated
+            base = endpoint.baseURL
+        } catch {
+            gatewayMoveError = (error as? ChatError)?.errorDescription
+                ?? "新服务器暂未连通，已保留旧地址和聊天记录。"
         }
     }
 }

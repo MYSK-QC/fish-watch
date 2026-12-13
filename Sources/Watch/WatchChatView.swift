@@ -1,4 +1,7 @@
 import Foundation
+import CoreGraphics
+import ImageIO
+import PhotosUI
 import SwiftUI
 
 @main
@@ -184,6 +187,14 @@ private struct WatchConversationRow: View {
 @MainActor
 private struct WatchChatView: View {
     @StateObject private var voicePlayback = VoicePlayback()
+    @State private var readingMessage: ChatMessage?
+    @State private var photoSelection: PhotosPickerItem?
+    @State private var photoDraft: PhotoPickerPayload?
+    @State private var photoEnabledFor: EndpointSettings?
+    @State private var loadingPhoto = false
+    @State private var photoError: String?
+    @State private var confirmPhotoDiscard = false
+    @FocusState private var inputFocused: Bool
     @Environment(\.scenePhase) private var audioPhase
     let conversation: WatchConversation
     @ObservedObject var chats: WatchChats
@@ -193,6 +204,16 @@ private struct WatchChatView: View {
     private var thread: Conversation? { chats.threads[id] }
     private var busy: Bool { chats.sending.contains(id) }
     private var ready: Bool { conversation.endpoint.requestSettings.isReady }
+    private var photoTarget: EndpointSettings? { syncEnabled && ready ? conversation.endpoint.requestSettings : nil }
+    private var canPickPhoto: Bool { photoTarget != nil && photoTarget == photoEnabledFor }
+    private var canCompose: Bool { ready && !busy && !loadingPhoto && thread?.pendingMessage == nil }
+    private var photoPreview: CGImage? {
+        guard let data = photoDraft?.jpeg,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                       kCGImageSourceThumbnailMaxPixelSize: 100] as CFDictionary
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options)
+    }
     private var draft: Binding<String> {
         Binding(get: { chats.drafts[id] ?? "" }, set: { chats.drafts[id] = $0 })
     }
@@ -225,6 +246,35 @@ private struct WatchChatView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             composer
         }
+        .confirmationDialog("放弃这张待确认的照片？", isPresented: $confirmPhotoDiscard, titleVisibility: .visible) {
+            Button("放弃照片", role: .destructive) {
+                chats.discardPendingPhoto(id)
+                chats.load(conversation)
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("如果服务器已经收到，不会删除服务器上的消息。")
+        }
+        .sheet(item: $readingMessage) { message in
+            ScrollView {
+                Text(message.text)
+                    .font(.body)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal)
+            }
+        }
+        .task(id: photoTarget) {
+            guard let target = photoTarget else { photoEnabledFor = nil; return }
+            let allowed = await ChatClient(settings: target).canSendOutgoingPhoto()
+            guard !Task.isCancelled, target == photoTarget else { return }
+            photoEnabledFor = allowed ? target : nil
+        }
+        .task(id: photoSelection) {
+            if let photoSelection { await preparePhoto(photoSelection) }
+        }
+        .onChange(of: conversation.endpoint.requestSettings) { _, _ in
+            clearPhoto()
+        }
     }
 
     private func bubble(_ message: ChatMessage) -> some View {
@@ -245,7 +295,14 @@ private struct WatchChatView: View {
                     VoiceMessageButton(playback: voicePlayback, message: message, settings: conversation.endpoint.requestSettings)
                 } else {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(message.text)
+                        if let caption = message.outgoingPhotoCaption {
+                            Label("图片", systemImage: "photo")
+                            if !caption.isEmpty { Text(caption) }
+                        } else {
+                            Text(message.text)
+                                .onTapGesture(count: 2) { readingMessage = message }
+                                .accessibilityAction(named: Text("查看全文")) { readingMessage = message }
+                        }
                         if let issue { Text(issue).font(.caption2).opacity(0.8) }
                     }
                 }
@@ -273,30 +330,96 @@ private struct WatchChatView: View {
                         .font(.caption2)
                         .foregroundStyle(.red)
                         .lineLimit(2)
-                    Button("重试") { Task { await chats.send(conversation, sync: syncEnabled, retry: true) } }
-                        .font(.caption2)
+                    HStack {
+                        Button("重试") { Task { await chats.send(conversation, sync: syncEnabled, retry: true) } }
+                            .font(.caption2)
+                        if thread?.pendingMessage?.outgoingPhotoCaption != nil {
+                            Button("放弃", role: .destructive) { confirmPhotoDiscard = true }
+                                .font(.caption2)
+                        }
+                    }
                 }
             }
             if let error = chats.syncErrors[id] {
                 Text(error).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
             }
+            if let error = photoError ?? (thread?.pendingMessage == nil ? chats.errors[id] : nil) {
+                Text(error).font(.caption2).foregroundStyle(.red).lineLimit(2)
+            }
+            if loadingPhoto {
+                ProgressView("正在读取照片…").font(.caption2)
+            } else if let photoPreview {
+                HStack(spacing: 4) {
+                    Image(decorative: photoPreview, scale: 1)
+                        .resizable().scaledToFit().frame(width: 32, height: 26)
+                        .accessibilityHidden(true)
+                    Text("待发送照片").font(.caption2)
+                    Button { clearPhoto() } label: { Image(systemName: "xmark.circle") }
+                        .accessibilityLabel("取消照片")
+                }
+            }
             HStack(spacing: 4) {
-                TextField("说点什么", text: draft)
+                TextField(photoDraft == nil ? "说点什么" : "加说明", text: draft)
                     .font(.footnote)
-                    .disabled(!ready)
-                Button {
-                    Task { await chats.send(conversation, sync: syncEnabled) }
-                } label: {
-                    Image(systemName: "paperplane.fill")
-                        .font(.footnote)
+                    .focused($inputFocused)
+                    .submitLabel(.done)
+                    .onSubmit { sendDraft() }
+                    .accessibilityLabel("键盘输入")
+                    .disabled(!canCompose)
+                if canPickPhoto {
+                    PhotosPicker(selection: $photoSelection, matching: .images, preferredItemEncoding: .current) {
+                        Image(systemName: "photo")
+                    }
+                    .accessibilityLabel("选择照片")
+                    .disabled(!canCompose || thread?.sharedThreadID == nil)
+                }
+                Button { sendDraft() } label: {
+                    Image(systemName: "paperplane.fill").font(.footnote)
                 }
                 .accessibilityLabel("发送")
-                .disabled(!ready || busy || thread?.pendingMessage != nil
-                          || draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!canCompose || (photoDraft == nil
+                          && draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
             }
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 3)
         .background(.regularMaterial)
+    }
+
+    private func sendDraft() {
+        guard canCompose else { return }
+        let bytes = photoDraft?.jpeg
+        if bytes != nil && !canPickPhoto {
+            photoError = "当前会话未确认可以发图。"
+            return
+        }
+        inputFocused = false
+        photoError = nil
+        if bytes != nil { clearPhoto() }
+        Task { await chats.send(conversation, sync: syncEnabled, photo: bytes) }
+    }
+
+    private func clearPhoto() {
+        photoSelection = nil
+        photoDraft = nil
+        loadingPhoto = false
+    }
+
+    private func preparePhoto(_ selection: PhotosPickerItem) async {
+        guard let target = photoTarget, target == photoEnabledFor else { clearPhoto(); return }
+        loadingPhoto = true
+        photoDraft = nil
+        photoError = nil
+        let result: Result<PhotoPickerPayload?, Error>
+        do { result = .success(try await selection.loadTransferable(type: PhotoPickerPayload.self)) }
+        catch { result = .failure(error) }
+        guard !Task.isCancelled, target == photoTarget, selection == photoSelection else { return }
+        loadingPhoto = false
+        switch result {
+        case .success(.some(let prepared)): photoDraft = prepared
+        case .success(.none): photoError = "无法读取这张照片。"
+        case .failure(let error): photoError = (error as? ChatError)?.errorDescription ?? "无法读取这张照片。"
+        }
+        photoSelection = nil
     }
 }

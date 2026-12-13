@@ -1,0 +1,62 @@
+name: FishWatch combined preview
+
+on:
+  push:
+    branches: [build/fishwatch-combined-preview]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    if: github.ref == 'refs/heads/build/fishwatch-combined-preview'
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      FISHWATCH_PREVIEW_GATEWAY: "https://gw.suyi.asia:8443/v1"
+      FISHWATCH_PREVIOUS_GATEWAY: ${{ secrets.FISHWATCH_PERSONAL_GATEWAY_URL }}
+      BUILD_NUMBER: "31"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: xcodebuild -version
+      - name: Generate the iPhone and Watch project
+        run: |
+          if ! command -v xcodegen >/dev/null; then brew install xcodegen; fi
+          xcodegen generate
+      - name: Exercise existing chat, image and gateway transition
+        run: bash tests/smoke.sh
+      - name: Compile both apps without publishing
+        run: |
+          xcodebuild -project FishWatch.xcodeproj -scheme FishWatch -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath build/FishWatch.xcarchive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            FISHWATCH_PERSONAL_GATEWAY_URL="$FISHWATCH_PREVIEW_GATEWAY" \
+            FISHWATCH_PREVIOUS_GATEWAY_URL="$FISHWATCH_PREVIOUS_GATEWAY" archive
+      - name: Verify both builds and the self-use gateway
+        run: |
+          app=build/FishWatch.xcarchive/Products/Applications/FishWatch.app
+          watch="$(find "$app/Watch" -maxdepth 1 -type d -name '*.app' -print -quit)"
+          test -n "$watch"
+          get() { /usr/libexec/PlistBuddy -c "Print :$2" "$1/Info.plist"; }
+          test "$(get "$app" CFBundleVersion)" = "$BUILD_NUMBER"
+          test "$(get "$watch" CFBundleVersion)" = "$BUILD_NUMBER"
+          test "$(get "$app" CFBundleIdentifier)" = com.mysk.fishwatch
+          test "$(get "$watch" CFBundleIdentifier)" = com.mysk.fishwatch.watchkitapp
+          test "$(get "$app" FishWatchPersonalGatewayURL)" = "$FISHWATCH_PREVIEW_GATEWAY"
+          test "$(get "$app" FishWatchPreviousGatewayURL)" = "$FISHWATCH_PREVIOUS_GATEWAY"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.usernotifications.time-sensitive' signing/PushTimeSensitive.entitlements)" = true
+          mkdir -p build/Payload
+          ditto "$app" build/Payload/FishWatch.app
+          cd build && zip -qry FishWatch-31-preview-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FishWatch-31-preview-unsigned
+          path: build/FishWatch-31-preview-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7

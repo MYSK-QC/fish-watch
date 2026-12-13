@@ -15,6 +15,15 @@ final class WatchChats: ObservableObject {
         let tag = credentialTag(conversation.endpoint)
         if let current = threads[conversation.id], current.endpoint == route, current.localCredentialTag == tag { return }
         if let data = UserDefaults.standard.data(forKey: storageKey(for: conversation.id)),
+           let stored = try? JSONDecoder().decode(Conversation.self, from: data), stored.id == conversation.id,
+           stored.pendingMessage?.outgoingPhotoCaption != nil,
+           stored.endpoint != route || stored.localCredentialTag != tag {
+            // Never re-send staged bytes to a different gateway or silently drop them.
+            threads[conversation.id] = stored
+            errors[conversation.id] = "原网关还有待确认照片。换回原网关可重试，或手动放弃。"
+            return
+        }
+        if let data = UserDefaults.standard.data(forKey: storageKey(for: conversation.id)),
            var cached = try? JSONDecoder().decode(Conversation.self, from: data),
            cached.id == conversation.id,
            (cached.localCredentialTag == nil || cached.localCredentialTag == tag),
@@ -46,7 +55,8 @@ final class WatchChats: ObservableObject {
             let client = ChatClient(settings: conversation.endpoint.requestSettings)
             guard let routeKey = client.inboxRouteKey, seen.insert(routeKey).inserted else { continue }
             load(conversation)
-            guard let before = threads[conversation.id] else { continue }
+            guard let before = threads[conversation.id], before.endpoint == storedRoute(conversation.endpoint),
+                  before.localCredentialTag == credentialTag(conversation.endpoint) else { continue }
             var threadID = before.sharedThreadID
             var cursor = before.historyCursor ?? 0
             do {
@@ -72,17 +82,34 @@ final class WatchChats: ObservableObject {
         }
     }
 
-    func send(_ conversation: WatchConversation, sync: Bool, retry: Bool = false) async {
+    func send(_ conversation: WatchConversation, sync: Bool, retry: Bool = false, photo: Data? = nil) async {
         let id = conversation.id
         let settings = conversation.endpoint.requestSettings
         guard settings.isReady, !sending.contains(id) else { return }
         load(conversation)
-        guard var thread = threads[id] else { return }
+        guard var thread = threads[id], thread.endpoint == storedRoute(conversation.endpoint),
+              thread.localCredentialTag == credentialTag(conversation.endpoint) else { return }
 
         let pending: ChatMessage
         if retry {
             guard let existing = thread.pendingMessage else { return }
             pending = existing
+        } else if let photo {
+            guard thread.pendingMessage == nil, sync, thread.sharedThreadID != nil else { return }
+            guard let caption = OutgoingPhoto.caption(drafts[id] ?? "") else {
+                errors[id] = "图片说明太长。"
+                return
+            }
+            let messageID = UUID()
+            prunePhotos()
+            do { try PhotoOutbox.local.put(photo, id: messageID) }
+            catch { errors[id] = "无法保存待发送照片，请重新选择。"; return }
+            guard let staged = thread.stagePhoto(caption: caption, id: messageID) else {
+                PhotoOutbox.local.remove(messageID)
+                return
+            }
+            pending = staged
+            drafts[id] = nil
         } else {
             guard let staged = thread.stage(drafts[id] ?? "") else { return }
             pending = staged
@@ -94,8 +121,17 @@ final class WatchChats: ObservableObject {
         defer { sending.remove(id) }
 
         do {
-            let result = try await ChatClient(settings: settings).submit(history: thread.messages, pending: pending,
-                                                                      sync: sync, threadID: thread.sharedThreadID)
+            let client = ChatClient(settings: settings)
+            let result: ChatSubmission
+            if pending.outgoingPhotoCaption != nil {
+                guard sync, let shared = thread.sharedThreadID, let jpeg = PhotoOutbox.local.get(pending.id) else {
+                    throw ChatError(message: "本机找不到可重试的照片，请先核对会话。")
+                }
+                result = .accepted(try await client.submitOutgoingPhoto(pending: pending, jpeg: jpeg, threadID: shared))
+            } else {
+                result = try await client.submit(history: thread.messages, pending: pending,
+                                                 sync: sync, threadID: thread.sharedThreadID)
+            }
             if var latest = threads[id], latest.endpoint == storedRoute(conversation.endpoint),
                latest.localCredentialTag == thread.localCredentialTag {
                 switch result {
@@ -110,6 +146,26 @@ final class WatchChats: ObservableObject {
                threads[id]?.localCredentialTag == thread.localCredentialTag,
                threads[id]?.pendingMessage?.id == pending.id { errors[id] = error.localizedDescription }
         }
+    }
+
+    func discardPendingPhoto(_ id: UUID) {
+        guard !sending.contains(id), var thread = threads[id], let pending = thread.pendingMessage,
+              pending.outgoingPhotoCaption != nil else { return }
+        thread.pendingMessage = nil
+        save(thread)
+        PhotoOutbox.local.remove(pending.id)
+        errors[id] = nil
+    }
+
+    private func prunePhotos() {
+        let defaults = UserDefaults.standard
+        let pending = Set(defaults.dictionaryRepresentation().keys.compactMap { key -> UUID? in
+            guard key.hasPrefix("watch.history.v1."), let data = defaults.data(forKey: key),
+                  let record = try? JSONDecoder().decode(Conversation.self, from: data),
+                  let pending = record.pendingMessage, pending.outgoingPhotoCaption != nil else { return nil }
+            return pending.id
+        })
+        PhotoOutbox.local.prune(keeping: pending)
     }
 
     private func credentialTag(_ endpoint: ConvoEndpoint) -> String {
