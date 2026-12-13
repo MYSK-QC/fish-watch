@@ -16,8 +16,6 @@ jobs:
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
       HOMEBREW_NO_AUTO_UPDATE: "1"
-      FISHWATCH_PREVIEW_GATEWAY: "https://gw.suyi.asia:8443/v1"
-      FISHWATCH_PREVIOUS_GATEWAY: ${{ secrets.FISHWATCH_PERSONAL_GATEWAY_URL }}
       BUILD_NUMBER: "31"
     steps:
       - uses: actions/checkout@v4
@@ -36,9 +34,9 @@ jobs:
             -destination 'generic/platform=iOS' -archivePath build/FishWatch.xcarchive \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
-            FISHWATCH_PERSONAL_GATEWAY_URL="$FISHWATCH_PREVIEW_GATEWAY" \
-            FISHWATCH_PREVIOUS_GATEWAY_URL="$FISHWATCH_PREVIOUS_GATEWAY" archive
-      - name: Verify both builds and the self-use gateway
+            FISHWATCH_PERSONAL_GATEWAY_URL= \
+            FISHWATCH_PREVIOUS_GATEWAY_URL= archive
+      - name: Verify both builds and absence of personal gateways
         run: |
           app=build/FishWatch.xcarchive/Products/Applications/FishWatch.app
           watch="$(find "$app/Watch" -maxdepth 1 -type d -name '*.app' -print -quit)"
@@ -48,8 +46,8 @@ jobs:
           test "$(get "$watch" CFBundleVersion)" = "$BUILD_NUMBER"
           test "$(get "$app" CFBundleIdentifier)" = com.mysk.fishwatch
           test "$(get "$watch" CFBundleIdentifier)" = com.mysk.fishwatch.watchkitapp
-          test "$(get "$app" FishWatchPersonalGatewayURL)" = "$FISHWATCH_PREVIEW_GATEWAY"
-          test "$(get "$app" FishWatchPreviousGatewayURL)" = "$FISHWATCH_PREVIOUS_GATEWAY"
+          test -z "$(get "$app" FishWatchPersonalGatewayURL 2>/dev/null || true)"
+          test -z "$(get "$app" FishWatchPreviousGatewayURL 2>/dev/null || true)"
           test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.usernotifications.time-sensitive' signing/PushTimeSensitive.entitlements)" = true
           mkdir -p build/Payload
           ditto "$app" build/Payload/FishWatch.app
