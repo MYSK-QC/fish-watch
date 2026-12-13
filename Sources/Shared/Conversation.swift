@@ -1,7 +1,7 @@
 import Foundation
 
 struct ConvoEndpoint: Codable, Equatable {
-    var baseURL: String = "https://vps.suyi.asia:8443"
+    var baseURL: String = "https://gw.suyi.asia:8443"
     var token: String = ""
     var model: String = "ake"
 }
