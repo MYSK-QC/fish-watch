@@ -65,14 +65,14 @@ extension ChatClient {
 
     func canSendOutgoingPhoto() async -> Bool {
         guard let request = makeOutgoingPhotoCapabilitiesRequest(),
-              let result = try? await OutgoingPhotoTransport.session.data(for: request),
+              let result = try? await GatewayNoRedirectTransport.session.data(for: request),
               !Task.isCancelled else { return false }
         return Self.decodeOutgoingPhotoCapability(result.0, status: (result.1 as? HTTPURLResponse)?.statusCode ?? 0)
     }
 
     func submitOutgoingPhoto(pending: ChatMessage, jpeg: Data, threadID: UUID?) async throws -> MessageReceipt {
         let request = try makeOutgoingPhotoRequest(pending: pending, jpeg: jpeg, threadID: threadID)
-        let (data, response) = try await OutgoingPhotoTransport.session.data(for: request)
+        let (data, response) = try await GatewayNoRedirectTransport.session.data(for: request)
         return try Self.decodeOutgoingPhotoReceipt(data, status: (response as? HTTPURLResponse)?.statusCode ?? 0,
                                                    pending: pending.id, threadID: threadID)
     }
@@ -98,12 +98,12 @@ extension ChatClient {
     }
 }
 
-private final class OutgoingPhotoTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class GatewayNoRedirectTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.urlCredentialStorage = nil
-        return URLSession(configuration: config, delegate: OutgoingPhotoTransport(), delegateQueue: nil)
+        return URLSession(configuration: config, delegate: GatewayNoRedirectTransport(), delegateQueue: nil)
     }()
 
     // An upload and its bearer must not be forwarded to another URL.

@@ -94,7 +94,8 @@ struct ConversationListView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        conversations.append(Conversation(name: "新对话"))
+                        let base = GatewayTransition.configured?.destination ?? ""
+                        conversations.append(Conversation(name: "新对话", endpoint: ConvoEndpoint(baseURL: base)))
                         save()
                     } label: {
                         Image(systemName: "plus")
@@ -488,6 +489,9 @@ struct ConversationSettingsView: View {
     @State private var base = ""
     @State private var token = ""
     @State private var model = ""
+    @State private var showGatewayMove = false
+    @State private var movingGateway = false
+    @State private var gatewayMoveError: String?
 
     var body: some View {
         Form {
@@ -503,7 +507,16 @@ struct ConversationSettingsView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
             }
-            .disabled(!convo.canChangeEndpoint)
+            .disabled(!convo.canChangeEndpoint || movingGateway)
+            if let transition = GatewayTransition.configured, transition.candidate(for: convo) != nil {
+                Section("自用网关") {
+                    Button(movingGateway ? "正在核对原会话…" : "切换到新服务器") { showGatewayMove = true }
+                        .disabled(movingGateway)
+                }
+            }
+            if let gatewayMoveError {
+                Section { Text(gatewayMoveError).font(.footnote).foregroundStyle(.red) }
+            }
             Section {
                 Button("保存并返回") {
                     convo.name = name.isEmpty ? convo.name : name
@@ -515,19 +528,55 @@ struct ConversationSettingsView: View {
                     }
                     dismiss()
                 }
+                .disabled(movingGateway)
                 Text(convo.canChangeEndpoint
                      ? "每个对话可以填不同的地址和模型；地址填到 /v1 为止。"
-                     : "已有聊天记录或待确认消息。更换接口、令牌或模型时，请返回列表新建对话。")
+                     : "已有记录的会话不会随默认地址变化。可用时，使用自用网关的切换入口保留记录。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
         }
         .navigationTitle("对话设置")
+        .interactiveDismissDisabled(movingGateway)
+        .confirmationDialog("切换当前会话的服务器？", isPresented: $showGatewayMove, titleVisibility: .visible) {
+            Button("验证并切换") {
+                guard let transition = GatewayTransition.configured else { return }
+                Task { await moveGateway(through: transition) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将用当前令牌核对新服务器上的原会话与发图权限。验证失败就保留旧地址，聊天记录不会被删除。")
+        }
         .onAppear {
             name = convo.name
             base = convo.endpoint.baseURL
             token = convo.endpoint.token
             model = convo.endpoint.model
+        }
+    }
+
+    @MainActor
+    private func moveGateway(through transition: GatewayTransition) async {
+        guard !movingGateway else { return }
+        movingGateway = true
+        gatewayMoveError = nil
+        defer { movingGateway = false }
+        let before = convo
+        do {
+            let endpoint = try await transition.verify(before)
+            guard !Task.isCancelled, convo.id == before.id, convo.endpoint == before.endpoint,
+                  convo.sharedThreadID == before.sharedThreadID, convo.historyCursor == before.historyCursor,
+                  transition.candidate(for: convo) != nil else {
+                gatewayMoveError = "会话刚有变化，已保留旧地址。请稍后重试。"
+                return
+            }
+            var updated = convo
+            updated.endpoint = endpoint
+            convo = updated
+            base = endpoint.baseURL
+        } catch {
+            gatewayMoveError = (error as? ChatError)?.errorDescription
+                ?? "新服务器暂未连通，已保留旧地址和聊天记录。"
         }
     }
 }

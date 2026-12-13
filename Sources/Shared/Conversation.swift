@@ -248,10 +248,13 @@ enum ConvoStore {
         let existing = load(from: defaults)
         if !existing.isEmpty { return existing }
         let old = EndpointSettings.load(from: defaults)
-        let base = old.baseURL.isEmpty ? "" : old.baseURL
+        let personalDefault = old.baseURL.isEmpty ? GatewayTransition.configured?.destination : nil
+        let base = personalDefault ?? old.baseURL
+        // Never forward an unscoped legacy token to a newly configured default.
+        let token = personalDefault == nil ? old.token : ""
         let seeded = [
-            Conversation(name: "溯", endpoint: ConvoEndpoint(baseURL: base, token: old.token, model: "su")),
-            Conversation(name: "阿壳", endpoint: ConvoEndpoint(baseURL: base, token: old.token, model: "ake")),
+            Conversation(name: "溯", endpoint: ConvoEndpoint(baseURL: base, token: token, model: "su")),
+            Conversation(name: "阿壳", endpoint: ConvoEndpoint(baseURL: base, token: token, model: "ake")),
         ]
         save(seeded, to: defaults)
         return seeded
