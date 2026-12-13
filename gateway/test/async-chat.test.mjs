@@ -10,11 +10,14 @@ import { createGateway } from '../index.mjs';
 async function fixture(t) {
   const baseDir = await mkdtemp(join(tmpdir(), 'fishwatch-async-'));
   const thread = randomUUID();
+  const leadThread = randomUUID();
   const alerts = [];
   const open = [];
-  const option = { routes: [{ id: 'ake', port: 3082, internalToken: 'test' }],
+  const option = { routes: [{ id: 'ake', port: 3082, internalToken: 'test' },
+    { id: 'lead', port: 3086, internalToken: 'test' }],
     token: ['phone', 'watch', 'outside'].map(id => ({ id, tokenHash: createHash('sha256').update(id).digest('hex') })),
-    history: [{ id: thread, model: 'ake', deviceIds: ['phone', 'watch'] }],
+    history: [{ id: thread, model: 'ake', deviceIds: ['phone', 'watch'] },
+      { id: leadThread, model: 'lead', deviceIds: ['phone', 'watch'] }],
     apns: { environment: 'production', platforms: ['ios', 'watchos'] } };
   t.after(async () => {
     for (const server of open) await new Promise(resolve => server.close(resolve));
@@ -35,16 +38,16 @@ async function fixture(t) {
         body: body && JSON.stringify(body) });
     }
     return {
-      send: (id, auth = 'phone', prefer = true, content = '测试发送', expected = thread) =>
-        request('/v1/chat/completions', auth, { model: 'ake', fishwatch_sync: true, fishwatch_thread: expected,
+      send: (id, auth = 'phone', prefer = true, content = '测试发送', expected = thread, model = 'ake') =>
+        request('/v1/chat/completions', auth, { model, fishwatch_sync: true, fishwatch_thread: expected,
           client_msg_id: id, messages: [{ role: 'user', content }] }, prefer),
-      history: (auth = 'phone', id = '', after = 0) =>
-        request('/v1/history?model=ake&after=' + after + (id ? '&awaiting=' + id : ''), auth),
+      history: (auth = 'phone', id = '', after = 0, model = 'ake') =>
+        request('/v1/history?model=' + model + '&after=' + after + (id ? '&awaiting=' + id : ''), auth),
       register: (auth, platform, token) =>
         request('/v1/push-registration', auth, { platform, token, installation: randomUUID() }),
     };
   }
-  return { start, alerts, thread };
+  return { start, alerts, thread, leadThread };
 }
 
 async function until(check) {
@@ -138,4 +141,39 @@ test('new process treats an interrupted in-flight send as unconfirmed, never res
     hold.resolve();
     await until(async () => (await (await first.history('phone', id)).json()).reply_statuses[0]?.state === 'replied');
   }
+});
+
+test('lead issues a receipt even while its mapped upstream is held, and isolates the eventual reply', async t => {
+  const { start, thread, leadThread } = await fixture(t);
+  const hold = Promise.withResolvers();
+  const calls = [];
+  const chat = await start(async url => {
+    calls.push(url.port);
+    await hold.promise;
+    return Response.json({ answer: '运维回复' });
+  });
+  const id = randomUUID();
+  try {
+    const accepted = await chat.send(id, 'phone', true, '运维测试', leadThread, 'lead');
+    assert.equal(accepted.status, 202);
+    const receipt = await accepted.json();
+    assert.equal(receipt.thread_id, leadThread);
+    assert.equal(receipt.message_id, id);
+    assert.equal((await chat.send(id, 'outside', true, '运维测试', leadThread, 'lead')).status, 404);
+    assert.equal((await chat.send(id, 'phone', true, '运维测试', thread, 'lead')).status, 409);
+    assert.equal((await chat.history('outside', id, 0, 'lead')).status, 404);
+    const watch = await (await chat.history('watch', id, 0, 'lead')).json();
+    assert.deepEqual(watch.messages.map(x => [x.id, x.role]), [[id, 'user']]);
+    assert.deepEqual(watch.reply_statuses, [{ id, state: 'waiting' }]);
+    const ake = await (await chat.history('phone', id, 0, 'ake')).json();
+    assert.deepEqual(ake.messages, []);
+    assert.deepEqual(ake.reply_statuses, []);
+    await until(() => calls.length > 0);
+    assert.deepEqual(calls, ['3086']);
+  } finally { hold.resolve(); }
+  const page = await until(async () => {
+    const p = await (await chat.history('watch', id, 0, 'lead')).json();
+    return p.reply_statuses[0]?.state === 'replied' && p;
+  });
+  assert.deepEqual(page.messages.filter(x => x.role === 'assistant').map(x => [x.reply_to, x.text]), [[id, '运维回复']]);
 });

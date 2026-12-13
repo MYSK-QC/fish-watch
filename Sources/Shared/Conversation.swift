@@ -17,14 +17,79 @@ struct Conversation: Identifiable, Codable, Equatable {
     var sharedThreadID: UUID?
     var historyCursor: Int?
     var localCredentialTag: String?
+    var awaitingReplyIDs: [UUID]?
+    var replyIssues: [UUID: String]?
+
+    var isAwaitingReply: Bool { !(awaitingReplyIDs ?? []).isEmpty }
+
+    func replyIssue(for id: UUID) -> String? {
+        switch replyIssues?[id] {
+        case "failed": return "回复失败，消息已发出"
+        case "unconfirmed": return "回复未确认，消息已发出"
+        default: return nil
+        }
+    }
+
+    private mutating func expectReply(_ id: UUID) {
+        if awaitingReplyIDs == nil { awaitingReplyIDs = [] }
+        if awaitingReplyIDs?.contains(id) == false { awaitingReplyIDs?.append(id) }
+    }
+
+    @discardableResult
+    mutating func accept(_ receipt: MessageReceipt) -> Bool {
+        guard let pendingMessage, pendingMessage.id == receipt.messageID,
+              sharedThreadID == nil || sharedThreadID == receipt.threadID else { return false }
+        sharedThreadID = receipt.threadID
+        if !messages.contains(where: { $0.id == receipt.messageID }) {
+            var sent = pendingMessage
+            sent.at = Date(timeIntervalSince1970: receipt.atMS / 1000)
+            messages.append(sent)
+        }
+        self.pendingMessage = nil
+        expectReply(receipt.messageID)
+        orderMessages()
+        return true
+    }
 
     mutating func mergeHistory(_ page: HistoryPage) {
         guard sharedThreadID == nil || sharedThreadID == page.threadID else { return }
         sharedThreadID = page.threadID
         for row in page.messages where row.cursor > (historyCursor ?? 0) {
-            if !messages.contains(where: { $0.id == row.id }) { messages.append(row.local) }
-            if pendingMessage?.id == row.id { pendingMessage = nil }
+            if let staged = pendingMessage, staged.id == row.id, staged.outgoingPhotoCaption != nil,
+               row.role != .user || row.asyncSend != true || row.image?.valid != true {
+                // A text echo is not proof that the gateway accepted this image.
+                historyCursor = row.cursor
+                continue
+            }
+            let incoming = row.local
+            if let index = messages.firstIndex(where: { $0.id == row.id }) {
+                // An older client may have stored just the fallback message from its inbox.
+                if messages[index].role == incoming.role, let image = incoming.image {
+                    messages[index].image = image
+                }
+            } else {
+                messages.append(incoming)
+            }
+            if pendingMessage?.id == row.id {
+                if row.asyncSend == true { expectReply(row.id) }
+                pendingMessage = nil
+            }
+            if let replyTo = row.replyTo {
+                awaitingReplyIDs?.removeAll { $0 == replyTo }
+                replyIssues?[replyTo] = nil
+            }
             historyCursor = row.cursor
+        }
+        for status in page.replyStatuses ?? [] where awaitingReplyIDs?.contains(status.id) == true {
+            switch status.state {
+            case "replied":
+                awaitingReplyIDs?.removeAll { $0 == status.id }
+            case "failed", "unconfirmed":
+                awaitingReplyIDs?.removeAll { $0 == status.id }
+                if replyIssues == nil { replyIssues = [:] }
+                replyIssues?[status.id] = status.state
+            default: break
+            }
         }
         orderMessages()
     }
@@ -34,6 +99,10 @@ struct Conversation: Identifiable, Codable, Equatable {
         messages = messages.enumerated().sorted {
             $0.element.at == $1.element.at ? $0.offset < $1.offset : $0.element.at < $1.element.at
         }.map { $0.element }
+        #if os(watchOS)
+        // 手表只留最近 30 条；手机上保留完整历史。
+        if messages.count > 30 { messages = Array(messages.suffix(30)) }
+        #endif
     }
 
     @discardableResult
@@ -62,6 +131,7 @@ struct Conversation: Identifiable, Codable, Equatable {
             }
             inboxCursor = row.cursor
         }
+        orderMessages()
     }
 
 
@@ -78,6 +148,14 @@ struct Conversation: Identifiable, Codable, Equatable {
 
     var canChangeEndpoint: Bool { messages.isEmpty && pendingMessage == nil }
 
+    mutating func stagePhoto(caption: String, id: UUID) -> ChatMessage? {
+        guard pendingMessage == nil, let caption = OutgoingPhoto.caption(caption) else { return nil }
+        var message = ChatMessage(role: .user, text: caption.isEmpty ? "[图片]" : caption, id: id)
+        message.outgoingPhotoCaption = caption
+        pendingMessage = message
+        return message
+    }
+
     mutating func stage(_ text: String) -> ChatMessage? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard pendingMessage == nil, !trimmed.isEmpty else { return nil }
@@ -92,6 +170,7 @@ struct Conversation: Identifiable, Codable, Equatable {
         messages.append(pendingMessage)
         messages.append(ChatMessage(role: .assistant, text: reply))
         self.pendingMessage = nil
+        orderMessages()
         return true
     }
 

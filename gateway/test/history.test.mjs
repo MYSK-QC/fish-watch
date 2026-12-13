@@ -223,7 +223,10 @@ test('Aurabot installed voice service file is reused, not a QQ send', async t =>
   };
   process.env.FISHWATCH_WRITER_TOKEN = 'su-writer-long-token-for-test';
   try {
+    let toolsFor;
     const plugin = setup({
+      defineTool: tool => tool,
+      tool: selector => { toolsFor = selector; },
       config: () => ({ ext: { 'fishwatch-outbound': { voiceForPurpose: true } } }),
       use: key => key === 'voice' ? { speak: async text => {
         assert.equal(text, '测试已有音色'); spoke++;
@@ -231,7 +234,11 @@ test('Aurabot installed voice service file is reused, not a QQ send', async t =>
       } } : undefined,
       log: { warn() {} },
     });
-    assert.deepEqual(await plugin.dispatch({ text: '测试已有音色' }), { ok: true });
+    assert.equal(typeof plugin.dispatch, 'function');
+    assert.deepEqual(toolsFor({ chat: { kind: 'group' } }), []);
+    const registration = toolsFor({ chat: { kind: 'private' } });
+    assert.deepEqual(registration.map(tool => tool.name), ['fishwatch_send']);
+    assert.deepEqual(await registration[0].execute({ text: '测试已有音色' }), { ok: true, message: '已发到鱼信' });
     assert.equal(spoke, 1);
     const page = await (await g.get('/v1/history?model=su', 'phone')).json();
     assert.ok(page.messages[0].voice);
