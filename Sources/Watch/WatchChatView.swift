@@ -1,4 +1,7 @@
 import Foundation
+import ImageIO
+import PhotosUI
+import UniformTypeIdentifiers
 import SwiftUI
 
 @main
@@ -159,6 +162,11 @@ private struct WatchConversationRow: View {
 @MainActor
 private struct WatchChatView: View {
     @StateObject private var voicePlayback = VoicePlayback()
+    @State private var photo: PhotosPickerItem?
+    @State private var sendingPhoto = false
+    @State private var photoError: String?
+    @FocusState private var inputFocused: Bool
+    @State private var fullScreenMessage: ChatMessage?
     @Environment(\.scenePhase) private var audioPhase
     let conversation: WatchConversation
     @ObservedObject var chats: WatchChats
@@ -168,6 +176,7 @@ private struct WatchChatView: View {
     private var thread: Conversation? { chats.threads[id] }
     private var busy: Bool { chats.sending.contains(id) }
     private var ready: Bool { conversation.endpoint.requestSettings.isReady }
+    private var canCompose: Bool { ready && !busy && !sendingPhoto && thread?.pendingMessage == nil }
     private var draft: Binding<String> {
         Binding(get: { chats.drafts[id] ?? "" }, set: { chats.drafts[id] = $0 })
     }
@@ -200,6 +209,17 @@ private struct WatchChatView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             composer
         }
+        .fullScreenCover(item: $fullScreenMessage) { message in
+            VStack {
+                ScrollView {
+                    Text(message.text)
+                        .font(.title3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal)
+                }
+                Button("关闭") { fullScreenMessage = nil }
+            }
+        }
     }
 
     private func bubble(_ message: ChatMessage) -> some View {
@@ -219,6 +239,7 @@ private struct WatchChatView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
                 .background(own ? Color.blue : Color.gray.opacity(0.3), in: RoundedRectangle(cornerRadius: 10))
+                .onTapGesture(count: 2) { fullScreenMessage = message }
             if !own { Spacer(minLength: 20) }
         }
         .frame(maxWidth: .infinity)
@@ -226,7 +247,9 @@ private struct WatchChatView: View {
 
     private var composer: some View {
         VStack(spacing: 4) {
-            if busy {
+            if sendingPhoto {
+                Text("发图中…").font(.caption2).foregroundStyle(.secondary)
+            } else if busy {
                 Text("正在发送…").font(.caption2).foregroundStyle(.secondary)
             } else if !ready {
                 Text("请在 iPhone 上配置接口").font(.caption2).foregroundStyle(.secondary)
@@ -243,23 +266,98 @@ private struct WatchChatView: View {
             if let error = chats.syncErrors[id] {
                 Text(error).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
             }
-            HStack(spacing: 4) {
-                TextField("说点什么", text: draft)
-                    .font(.footnote)
-                    .disabled(!ready)
-                Button {
-                    Task { await chats.send(conversation, sync: syncEnabled) }
-                } label: {
-                    Image(systemName: "paperplane.fill")
-                        .font(.footnote)
-                }
-                .accessibilityLabel("发送")
-                .disabled(!ready || busy || thread?.pendingMessage != nil
-                          || draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            if let photoError {
+                Text(photoError).font(.caption2).foregroundStyle(.red).lineLimit(2)
             }
+            HStack(spacing: 8) {
+                Button {
+                    inputFocused = true
+                } label: {
+                    inputIcon("keyboard")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("输入消息")
+                .background {
+                    TextField("说点什么", text: draft)
+                        .focused($inputFocused)
+                        .submitLabel(.done)
+                        .onSubmit {
+                            inputFocused = false
+                            guard canCompose,
+                                  !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                            Task { await chats.send(conversation, sync: syncEnabled) }
+                        }
+                        .frame(width: 0, height: 0)
+                        .clipped()
+                        .accessibilityHidden(true)
+                }
+                PhotosPicker(selection: $photo, matching: .images) {
+                    inputIcon("photo")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("发送照片")
+                .disabled(!syncEnabled)
+                .onChange(of: photo) { _, item in
+                    guard let item, canCompose else { return }
+                    sendingPhoto = true
+                    photoError = nil
+                    Task { await sendPhoto(item) }
+                }
+            }
+            .disabled(!canCompose)
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 3)
         .background(.regularMaterial)
+    }
+
+    private func inputIcon(_ name: String) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 22))
+            .foregroundStyle(Color.accentColor)
+            .frame(width: 44, height: 44)
+            .background(Color.accentColor.opacity(0.15), in: Circle())
+    }
+
+    private func sendPhoto(_ item: PhotosPickerItem) async {
+        defer {
+            photo = nil
+            sendingPhoto = false
+        }
+        do {
+            guard let data = try await item.loadTransferable(type: Data.self) else {
+                throw ChatError(message: "无法读取照片")
+            }
+            let jpeg = try await Self.prepareJPEG(data)
+            try await ChatClient(settings: conversation.endpoint.requestSettings).sendImage(jpeg, caption: "")
+        } catch {
+            photoError = (error as? ChatError)?.errorDescription ?? "发图失败，请重试"
+            return
+        }
+        await chats.refreshInbox([conversation]) { target in
+            PhoneLink.shared.conversations.contains { $0.id == target.id && $0.endpoint == target.endpoint }
+        }
+    }
+
+    nonisolated private static func prepareJPEG(_ data: Data) async throws -> Data {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1024
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            throw ChatError(message: "无法读取照片")
+        }
+        for quality in [0.85, 0.7, 0.55, 0.4, 0.25, 0.1] {
+            let output = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(output, UTType.jpeg.identifier as CFString, 1, nil) else {
+                break
+            }
+            CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+            guard CGImageDestinationFinalize(destination) else { break }
+            if output.length <= 600 * 1024 { return output as Data }
+        }
+        throw ChatError(message: "照片压缩失败，请换一张")
     }
 }

@@ -142,7 +142,7 @@ struct ChatClient {
         return request
     }
 
-    #if os(iOS)
+    #if os(iOS) || os(watchOS)
     func sendImage(_ jpeg: Data, caption: String) async throws {
         guard var request = serviceRequest("fishwatch/image-messages") else {
             throw ChatError(message: "请检查网关设置")
