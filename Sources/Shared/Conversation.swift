@@ -1,7 +1,7 @@
 import Foundation
 
 struct ConvoEndpoint: Codable, Equatable {
-    var baseURL: String = ""
+    var baseURL: String = "https://vps.suyi.asia:8443"
     var token: String = ""
     var model: String = "ake"
 }
@@ -188,7 +188,7 @@ enum ConvoStore {
         let existing = load(from: defaults)
         if !existing.isEmpty { return existing }
         let old = EndpointSettings.load(from: defaults)
-        let base = old.baseURL.isEmpty ? "" : old.baseURL
+        let base = old.baseURL.isEmpty ? ConvoEndpoint().baseURL : old.baseURL
         let seeded = [
             Conversation(name: "溯", endpoint: ConvoEndpoint(baseURL: base, token: old.token, model: "su")),
             Conversation(name: "阿壳", endpoint: ConvoEndpoint(baseURL: base, token: old.token, model: "ake")),

@@ -1,4 +1,6 @@
 import SwiftUI
+import PhotosUI
+import ImageIO
 
 @main
 struct FishWatchApp: App {
@@ -79,7 +81,9 @@ struct ConversationListView: View {
             .navigationTitle("鱼信")
             .navigationDestination(for: UUID.self) { id in
                 if let snapshot = conversations.first(where: { $0.id == id }) {
-                    ChatView(convo: binding(for: snapshot), sendingIDs: $sendingIDs, syncEnabled: isSyncTarget(snapshot))
+                    ChatView(convo: binding(for: snapshot), sendingIDs: $sendingIDs, syncEnabled: isSyncTarget(snapshot)) {
+                        notificationRefresh &+= 1
+                    }
                 }
             }
             .toolbar {
@@ -199,11 +203,15 @@ struct ChatView: View {
     @State private var draft = ""
     @Binding var sendingIDs: Set<UUID>
     let syncEnabled: Bool
+    let refreshHistory: () -> Void
+    @State private var photo: PhotosPickerItem?
+    @State private var sendingImage = false
     @State private var confirmDiscard = false
     private var busy: Bool { sendingIDs.contains(convo.id) }
     @State private var errorText: String?
     @State private var showSettings = false
     @State private var expandedTimes: Set<UUID> = []
+    @State private var expandedBubbles: Set<UUID> = []
     @FocusState private var inputFocused: Bool
 
     private static let shortTimeFormatter = makeTimeFormatter("HH:mm")
@@ -225,7 +233,7 @@ struct ChatView: View {
                         ForEach(convo.timeline) { message in
                             bubble(message).id(message.id)
                         }
-                        if busy { Text("她正在打字…").font(.footnote).foregroundStyle(.secondary) }
+                        if busy { Text(sendingImage ? "发图中…" : "她正在打字…").font(.footnote).foregroundStyle(.secondary) }
                     }
                     .padding()
                 }
@@ -249,6 +257,14 @@ struct ChatView: View {
                 .padding(.horizontal)
             }
             HStack(spacing: 8) {
+                PhotosPicker(selection: $photo, matching: .images) {
+                    Image(systemName: "photo")
+                }
+                .accessibilityLabel("发送图片")
+                .disabled(busy || convo.pendingMessage != nil || !syncEnabled)
+                .onChange(of: photo) { _, item in
+                    if let item { Task { await sendImage(item) } }
+                }
                 TextField("说点什么…", text: $draft, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...4)
@@ -271,7 +287,7 @@ struct ChatView: View {
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button("设置") { showSettings = true }
+                Button("设置") { showSettings = true }.disabled(busy)
             }
             ToolbarItemGroup(placement: .keyboard) {
                 Spacer()
@@ -294,6 +310,52 @@ struct ChatView: View {
         }
     }
 
+    private func sendImage(_ item: PhotosPickerItem) async {
+        defer { photo = nil }
+        guard !busy, syncEnabled, convo.pendingMessage == nil else { return }
+        let id = convo.id
+        let client = ChatClient(settings: convo.endpoint.requestSettings)
+        let caption = draft
+        sendingIDs.insert(id)
+        sendingImage = true
+        errorText = nil
+        defer {
+            sendingIDs.remove(id)
+            sendingImage = false
+        }
+        do {
+            guard let data = try await item.loadTransferable(type: Data.self) else {
+                throw ChatError(message: "无法读取图片")
+            }
+            let jpeg = try await Task.detached(priority: .userInitiated) { try Self.compressPhoto(data) }.value
+            try await client.sendImage(jpeg, caption: caption)
+            if draft == caption { draft = "" }
+            refreshHistory()
+        } catch {
+            errorText = (error as? ChatError)?.message ?? "发图失败，请重试"
+        }
+    }
+
+    private nonisolated static func compressPhoto(_ data: Data) throws -> Data {
+        // 直接读取带方向校正的缩略图，避免解码整张原图。
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1600
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            throw ChatError(message: "无法读取图片")
+        }
+        let image = UIImage(cgImage: thumbnail)
+        for quality in stride(from: 90, through: 10, by: -10) {
+            if let jpeg = image.jpegData(compressionQuality: CGFloat(quality) / 100), jpeg.count <= 700 * 1024 {
+                return jpeg
+            }
+        }
+        throw ChatError(message: "图片太大，请换一张")
+    }
+
     private func bubble(_ message: ChatMessage) -> some View {
         let expanded = expandedTimes.contains(message.id)
         let formatter = expanded ? Self.fullTimeFormatter : Self.shortTimeFormatter
@@ -303,6 +365,21 @@ struct ChatView: View {
                 Group {
                     if message.voice?.valid == true {
                         VoiceMessageButton(playback: voicePlayback, message: message, settings: convo.endpoint.requestSettings)
+                    } else if message.text.count > 240 || message.text.filter(\.isNewline).count >= 8 {
+                        let isExpanded = expandedBubbles.contains(message.id)
+                        VStack(alignment: .trailing, spacing: 4) {
+                            Text(message.text)
+                                .lineLimit(isExpanded ? nil : 6)
+                            Button(isExpanded ? "收起" : "展开") {
+                                if isExpanded {
+                                    expandedBubbles.remove(message.id)
+                                } else {
+                                    expandedBubbles.insert(message.id)
+                                }
+                            }
+                            .font(.caption)
+                            .buttonStyle(.plain)
+                        }
                     } else {
                         Text(message.text)
                     }

@@ -142,6 +142,25 @@ struct ChatClient {
         return request
     }
 
+    #if os(iOS)
+    func sendImage(_ jpeg: Data, caption: String) async throws {
+        guard var request = serviceRequest("fishwatch/image-messages") else {
+            throw ChatError(message: "请检查网关设置")
+        }
+        request.httpMethod = "POST"
+        request.timeoutInterval = 60
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let payload: [String: Any] = [
+            "model": settings.model, "client_msg_id": UUID().uuidString, "caption": caption,
+            "image": ["mime_type": "image/jpeg", "data_base64": jpeg.base64EncodedString()]
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (_, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw ChatError(message: "网关未响应") }
+        guard http.statusCode == 202 else { throw ChatError(message: "发图失败（HTTP \(http.statusCode)）") }
+    }
+    #endif
+
     func makeVoiceRequest(id: UUID) -> URLRequest? {
         serviceRequest("voice", query: [
             URLQueryItem(name: "model", value: settings.model),
