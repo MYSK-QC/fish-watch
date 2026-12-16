@@ -1,0 +1,19 @@
+{
+  "path": "/v1/chat/completions",
+  "method": "POST",
+  "prefer": "respond-async",
+  "body": {
+    "model": "dsh-lab",
+    "stream": false,
+    "fishwatch_sync": true,
+    "client_msg_id": "DEADBEEF-0000-4000-8000-000000000012",
+    "fishwatch_thread": "DEADBEEF-0000-4000-8000-000000000001",
+    "messages": [
+      {
+        "role": "user",
+        "content": "异步测试"
+      }
+    ]
+  },
+  "history": "/v1/history?model=dsh-lab&after=0&thread=DEADBEEF-0000-4000-8000-000000000001&awaiting=deadbeef-0000-4000-8000-000000000012"
+}

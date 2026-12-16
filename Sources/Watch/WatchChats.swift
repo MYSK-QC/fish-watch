@@ -90,6 +90,11 @@ final class WatchChats: ObservableObject {
         guard var thread = threads[id], thread.endpoint == storedRoute(conversation.endpoint),
               thread.localCredentialTag == credentialTag(conversation.endpoint) else { return }
 
+        let text = retry ? (thread.pendingMessage?.text ?? "") : (drafts[id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if let reason = ChatClient(settings: settings).labSendError(sync: sync, text: text) {
+            errors[id] = reason
+            return
+        }
         let pending: ChatMessage
         if retry {
             guard let existing = thread.pendingMessage else { return }

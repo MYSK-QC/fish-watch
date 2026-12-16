@@ -23,12 +23,16 @@ enum ChatFlowSmoke {
                                                        threadID: thread, preferAsync: true)) == nil)
         precondition((try? ChatClient.decodeSubmission(data, status: 202, pending: out.id,
                                                        threadID: UUID(), preferAsync: true)) == nil)
+        precondition(chat.replyStatusText(for: out.id) == nil)
         precondition(chat.accept(receipt))
+        precondition(chat.replyStatusText(for: out.id) == "已发出，等回复")
         precondition(!chat.accept(receipt))
         precondition(chat.pendingMessage == nil && chat.timeline.map(\.id) == [out.id] && chat.isAwaitingReply)
         var reopened = try JSONDecoder().decode(Conversation.self, from: JSONEncoder().encode(chat))
         precondition(reopened.isAwaitingReply && reopened.pendingMessage == nil)
+        precondition(reopened.replyStatusText(for: out.id) == "已发出，等回复")
         precondition(reopened.stage("follow-up") != nil)
+        precondition(reopened.replyStatusText(for: reopened.pendingMessage!.id) == nil)
         let sent = HistoryMessage(id: out.id, cursor: 1, role: .user, text: "hello", atMS: 1700000000000,
                                   proactive: false, asyncSend: true)
         let reply = HistoryMessage(id: UUID(), cursor: 2, role: .assistant, text: "later",
@@ -36,6 +40,7 @@ enum ChatFlowSmoke {
         reopened.mergeHistory(HistoryPage(threadID: thread, messages: [sent, reply], hasMore: false))
         precondition(reopened.messages.map(\.id) == [out.id, reply.id] && !reopened.isAwaitingReply)
         precondition(reopened.pendingMessage?.text == "follow-up")
+        precondition(reopened.replyStatusText(for: out.id) == nil)
 
         var lostAck = Conversation(name: "Lost ACK", endpoint: chat.endpoint)
         let awaiting = lostAck.stage("hello")!
@@ -49,13 +54,67 @@ enum ChatFlowSmoke {
             replyStatuses: [ReplyStatus(id: awaiting.id, state: "unconfirmed")]))
         precondition(!lostAck.isAwaitingReply && lostAck.replyIssue(for: awaiting.id) != nil)
         precondition(lostAck.messages.count == 1 && lostAck.pendingMessage == nil)
+        precondition(lostAck.replyStatusText(for: awaiting.id) == "回复未确认，消息已发出")
+        let late = HistoryMessage(id: UUID(), cursor: 2, role: .assistant, text: "finally",
+                                  atMS: 1700000009000, proactive: false, replyTo: awaiting.id)
+        lostAck.mergeHistory(HistoryPage(threadID: thread, messages: [late], hasMore: false))
+        precondition(lostAck.replyStatusText(for: awaiting.id) == nil)
 
         let old = Data(#"{"choices":[{"message":{"content":"legacy reply"}}]}"#.utf8)
         let legacy = try ChatClient.decodeSubmission(old, status: 200, pending: out.id, threadID: nil, preferAsync: true)
         guard case .completed(let answer) = legacy, answer.text == "legacy reply" else { fatalError("Legacy reply lost") }
     }
 
+    static func labContract() throws {
+        let base = "http://127.0.0.1:19100/v1"
+        let token = String(repeating: "x", count: 32)
+        let client = ChatClient(settings: EndpointSettings(baseURL: base, token: token, model: "dsh-lab"))
+        let pending = ChatMessage(role: .user, text: "异步测试", id: UUID(uuidString: "DEADBEEF-0000-4000-8000-000000000012")!)
+        let thread = UUID(uuidString: "DEADBEEF-0000-4000-8000-000000000001")!
+        let history = [ChatMessage(role: .assistant, text: "must not leave the device")]
+        precondition(!client.supportsPush && client.makeInboxRequest(after: 0) == nil)
+        precondition(client.makeOutgoingPhotoCapabilitiesRequest() == nil)
+        precondition(client.serviceRequest("push-registration") == nil)
+        precondition(client.makeImageRequest(id: pending.id, variant: .thumb) == nil)
+        precondition(client.makeVoiceRequest(id: pending.id) == nil)
+        for (url, key) in [(base + "?x=1", token), (base + "#frag", token), (base + "/", token),
+                           ("https://test.invalid/v1", token), ("http://127.0.0.1:19101/v1", token),
+                           (base, ""), (base, token + "\n")] {
+            let invalid = ChatClient(settings: EndpointSettings(baseURL: url, token: key, model: "dsh-lab"))
+            precondition(invalid.inboxRouteKey == nil)
+            precondition((try? invalid.makeRequest(history: history, pending: pending, sync: true, preferAsync: true)) == nil)
+        }
+        #if FISHWATCH_DSH_LAB
+        let fixtureData = try Data(contentsOf: URL(fileURLWithPath: "tests/fixtures/dsh-lab.json"))
+        let fixture = try JSONSerialization.jsonObject(with: fixtureData) as! [String: Any]
+        let request = try client.makeRequest(history: history, pending: pending, sync: true, threadID: thread, preferAsync: true)
+        let payload = try JSONSerialization.jsonObject(with: request.httpBody!) as! NSDictionary
+        precondition(payload.isEqual(fixture["body"] as! NSDictionary))
+        let origin = "http://127.0.0.1:19100"
+        precondition(request.url?.absoluteString == origin + (fixture["path"] as! String))
+        precondition(request.httpMethod == (fixture["method"] as! String))
+        precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer " + token)
+        precondition(request.value(forHTTPHeaderField: "Prefer") == (fixture["prefer"] as! String))
+        let pull = client.makeHistoryRequest(after: 0, threadID: thread, awaiting: [pending.id])
+        precondition(pull?.url?.absoluteString == origin + (fixture["history"] as! String))
+        precondition(pull?.value(forHTTPHeaderField: "Authorization") == "Bearer " + token)
+        let initial = try client.makeRequest(history: history, pending: pending, sync: true, preferAsync: true)
+        let initialPayload = try JSONSerialization.jsonObject(with: initial.httpBody!) as! [String: Any]
+        precondition(initialPayload["fishwatch_thread"] == nil && initialPayload["fishwatch_sync"] as? Bool == true)
+        precondition((try? client.makeRequest(history: history, pending: pending, sync: false, preferAsync: true)) == nil)
+        precondition((try? client.makeRequest(history: history, pending: pending, sync: true, preferAsync: false)) == nil)
+        precondition((try? client.makeRequest(history: [], pending: history[0], sync: true, preferAsync: true)) == nil)
+        precondition(client.labSendError(sync: true, text: String(repeating: "🐟", count: 8000)) == nil)
+        precondition(client.labSendError(sync: true, text: String(repeating: "🐟", count: 8001)) != nil)
+        #else
+        precondition(client.inboxRouteKey == nil)
+        precondition(client.makeHistoryRequest(after: 0, threadID: thread) == nil)
+        precondition((try? client.makeRequest(history: history, pending: pending, sync: true, preferAsync: true)) == nil)
+        #endif
+    }
+
     static func main() throws {
+        try labContract()
         try PhotoSendSmoke.run()
         try GatewayTransitionSmoke.run()
         try asyncSendReceipt()

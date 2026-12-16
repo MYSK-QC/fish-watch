@@ -22,6 +22,13 @@ struct Conversation: Identifiable, Codable, Equatable {
 
     var isAwaitingReply: Bool { !(awaitingReplyIDs ?? []).isEmpty }
 
+    // A matching receipt (or matching asynchronous history echo) is not a reply.
+    // Anchor to the message ID so unrelated proactive messages never clear the label.
+    func replyStatusText(for id: UUID) -> String? {
+        if let issue = replyIssue(for: id) { return issue }
+        return awaitingReplyIDs?.contains(id) == true ? "已发出，等回复" : nil
+    }
+
     func replyIssue(for id: UUID) -> String? {
         switch replyIssues?[id] {
         case "failed": return "回复失败，消息已发出"

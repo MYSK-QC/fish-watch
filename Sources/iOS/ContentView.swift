@@ -385,7 +385,7 @@ struct ChatView: View {
     }
 
     private func bubble(_ message: ChatMessage) -> some View {
-        let issue = convo.replyIssue(for: message.id)
+        let issue = message.role == .user ? convo.replyStatusText(for: message.id) : nil
         return HStack {
             if message.role == .user { Spacer(minLength: 40) }
             VStack(alignment: message.role == .user ? .trailing : .leading, spacing: 2) {
@@ -456,6 +456,11 @@ struct ChatView: View {
         let conversationID = convo.id
         let settings = convo.endpoint.requestSettings
         guard settings.isReady, !sendingIDs.contains(conversationID) else { return }
+        let text = retry ? (convo.pendingMessage?.text ?? "") : draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let reason = ChatClient(settings: settings).labSendError(sync: syncEnabled, text: text) {
+            errorText = reason
+            return
+        }
         let pending: ChatMessage
         if retry {
             guard let existing = convo.pendingMessage else { return }

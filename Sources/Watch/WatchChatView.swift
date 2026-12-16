@@ -316,7 +316,7 @@ private struct WatchChatView: View {
 
     private func bubble(_ message: ChatMessage) -> some View {
         let own = message.role == .user
-        let issue = thread?.replyIssue(for: message.id)
+        let issue = own ? thread?.replyStatusText(for: message.id) : nil
         return HStack(spacing: 0) {
             if own { Spacer(minLength: 20) }
             Group {
@@ -327,6 +327,7 @@ private struct WatchChatView: View {
                         if !message.text.isEmpty && message.text != "[图片]" {
                             Text(message.text).font(.caption2)
                         }
+                        if let issue { Text(issue).font(.caption2).opacity(0.8) }
                     }
                 } else if message.voice?.valid == true {
                     VoiceMessageButton(playback: voicePlayback, message: message, settings: conversation.endpoint.requestSettings)

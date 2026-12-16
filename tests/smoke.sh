@@ -3,7 +3,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-swiftc Sources/Shared/Models.swift Sources/Shared/Conversation.swift Sources/Shared/ChatClient.swift Sources/Shared/PushRegistrationPolicy.swift Sources/Shared/PushNavigationPolicy.swift \
+if [[ "${1:-}" == "--dsh-lab" ]]; then
+    set -- -D FISHWATCH_DSH_LAB
+elif [[ "$#" -ne 0 ]]; then
+    echo 'usage: bash tests/smoke.sh [--dsh-lab]' >&2
+    exit 2
+fi
+swiftc "$@" Sources/Shared/Models.swift Sources/Shared/Conversation.swift Sources/Shared/ChatClient.swift Sources/Shared/PushRegistrationPolicy.swift Sources/Shared/PushNavigationPolicy.swift \
     Sources/Shared/OutgoingPhoto.swift Sources/Shared/GatewayTransition.swift Sources/iOS/PhotoOutbox.swift \
     tests/GatewayTransitionSmoke.swift tests/PhotoSendSmoke.swift tests/ChatFlowSmoke.swift -o "$tmp/fishwatch-smoke"
 "$tmp/fishwatch-smoke"

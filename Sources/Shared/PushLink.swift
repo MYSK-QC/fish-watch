@@ -109,7 +109,7 @@ final class PushLink: NSObject, ObservableObject, UNUserNotificationCenterDelega
     func sync(_ endpoints: [EndpointSettings]) async {
         let wasReady = !routes.isEmpty
         routes = Array(Set(endpoints.filter {
-            ChatClient(settings: $0).inboxRouteKey != nil
+            ChatClient(settings: $0).supportsPush
         }))
         if !routes.isEmpty && (!wasReady || (enabled && token == nil)) {
             refreshAuthorization()

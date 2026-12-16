@@ -81,9 +81,51 @@ struct ChatReply {
 struct ChatClient {
     var settings: EndpointSettings
 
+    // Reserved, opt-in text route. Never silently fall back to OpenAI-style full-history
+    // submission for an invalid or disabled lab. Physical devices have their own loopback.
+    private var isLab: Bool { settings.model == "dsh-lab" }
+
+    private var validLabEndpoint: Bool {
+        #if FISHWATCH_DSH_LAB && (targetEnvironment(simulator) || os(macOS) || os(Linux))
+        return isLab && settings.baseURL == "http://127.0.0.1:19100/v1"
+            && (32...128).contains(settings.token.utf8.count)
+            && settings.token.utf8.allSatisfy { byte in
+                (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
+                    || byte == 45 || byte == 95
+            }
+        #else
+        return false
+        #endif
+    }
+
+    // Run before staging as well as at the transport boundary: a configuration error
+    // must not clear the draft or leave an unsent message locking endpoint settings.
+    func labSendError(sync: Bool, text: String) -> String? {
+        guard isLab else { return nil }
+        guard validLabEndpoint else { return "独立测试仅限已启用的模拟器，请核对测试地址和令牌。" }
+        guard sync else { return "请打开原来的独立测试会话，不能从重复会话发送。" }
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, text.utf16.count <= 16_000 else { return "请发送非空短文本（最多 16000 个 UTF-16 单元）。" }
+        return nil
+    }
+
+    var supportsPush: Bool { !isLab && inboxRouteKey != nil }
+
+    private var chatTransport: URLSession {
+        isLab ? GatewayNoRedirectTransport.session : URLSession.shared
+    }
+
     func makeRequest(history: [ChatMessage], pending: ChatMessage, sync: Bool = false, threadID: UUID? = nil,
                      preferAsync: Bool = false) throws -> URLRequest {
         guard pending.outgoingPhotoCaption == nil else { throw ChatError(message: "图片必须从发图入口发送。") }
+        if let reason = labSendError(sync: sync, text: pending.text) {
+            throw ChatError(message: reason)
+        }
+        if isLab {
+            guard preferAsync, pending.role == .user, pending.voice == nil, pending.image == nil else {
+                throw ChatError(message: "独立测试仅支持异步文字消息。")
+            }
+        }
         guard var base = URLComponents(string: settings.baseURL),
               let scheme = base.scheme?.lowercased(), ["https", "http"].contains(scheme),
               let host = base.host, !host.isEmpty, base.user == nil, base.password == nil else {
@@ -103,11 +145,13 @@ struct ChatClient {
         }
         request.timeoutInterval = 300
 
+        let outgoing = isLab ? [pending] : history + [pending]
         var payload: [String: Any] = [
             "model": settings.model,
             "client_msg_id": pending.id.uuidString,
-            "messages": (history + [pending]).map { ["role": $0.role.rawValue, "content": $0.text] },
+            "messages": outgoing.map { ["role": $0.role.rawValue, "content": $0.text] },
         ]
+        if isLab { payload["stream"] = false }
         if sync && inboxRouteKey != nil {
             payload["fishwatch_sync"] = true
             if let threadID { payload["fishwatch_thread"] = threadID.uuidString }
@@ -118,7 +162,7 @@ struct ChatClient {
     }
 
     private var inboxBase: URLComponents? {
-        guard ["su", "ake", "lead"].contains(settings.model),
+        guard ["su", "ake", "lead"].contains(settings.model) || validLabEndpoint,
               !settings.token.isEmpty,
               var base = URLComponents(string: settings.baseURL),
               let scheme = base.scheme?.lowercased(),
@@ -143,7 +187,7 @@ struct ChatClient {
     }
 
     func makeInboxRequest(after: Int) -> URLRequest? {
-        guard var url = inboxBase else { return nil }
+        guard !isLab, var url = inboxBase else { return nil }
         url.queryItems = [URLQueryItem(name: "model", value: settings.model),
                           URLQueryItem(name: "after", value: String(max(0, after)))]
         guard let resolved = url.url else { return nil }
@@ -161,7 +205,7 @@ struct ChatClient {
     }
 
     func serviceRequest(_ endpoint: String, query: [URLQueryItem] = []) -> URLRequest? {
-        guard var base = inboxBase else { return nil }
+        guard !isLab || endpoint == "history", var base = inboxBase else { return nil }
         base.percentEncodedPath = String(base.percentEncodedPath.dropLast("inbox".count)) + endpoint
         base.queryItems = query.isEmpty ? nil : query
         guard let url = base.url else { return nil }
@@ -195,9 +239,9 @@ struct ChatClient {
 
     func fetchHistory(after: Int, threadID: UUID?, awaiting: [UUID] = []) async throws -> HistoryPage? {
         guard let request = makeHistoryRequest(after: after, threadID: threadID, awaiting: awaiting) else { return nil }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await chatTransport.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode
-        if status == 404 || status == 405 { return nil }
+        if !isLab && (status == 404 || status == 405) { return nil }
         if status == 409 { throw ChatError(message: "网关会话已更换，请在手机上新建会话。") }
         guard status == 200 else { throw ChatError(message: "历史同步失败（\(status ?? 0)）") }
         return try JSONDecoder().decode(HistoryPage.self, from: data)
@@ -218,8 +262,11 @@ struct ChatClient {
 
     func submit(history: [ChatMessage], pending: ChatMessage, sync: Bool = false, threadID: UUID? = nil) async throws -> ChatSubmission {
         let request = try makeRequest(history: history, pending: pending, sync: sync, threadID: threadID, preferAsync: true)
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await chatTransport.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw ChatError(message: "没有响应") }
+        if isLab && http.statusCode == 200 {
+            throw ChatError(message: "测试网关未返回异步回执，请先核对会话记录。")
+        }
         return try Self.decodeSubmission(data, status: http.statusCode, pending: pending.id, threadID: threadID,
                                          preferAsync: request.value(forHTTPHeaderField: "Prefer") != nil)
     }
